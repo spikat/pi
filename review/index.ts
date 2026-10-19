@@ -4,6 +4,7 @@ import { Container, Markdown, SelectList, Spacer, Text } from "@earendil-works/p
 import { ReviewUI } from "./web-ui.js";
 import { isSnapshotInspection } from "./inspection.js";
 import { isTestPath, parseFindings } from "./findings.js";
+import { PR_SUMMARY_REQUIREMENT, renderPullRequestDescription, type PullRequestSummaryContext } from "./summary.js";
 import { parseInlineFinding, postInlineFinding, validateInlineFindings } from "./inline.js";
 import { ALL_COMMENTS, CHECK_COMMENTS, JUST_ME, checkPrompt, chooseCommentActions, currentGitLogin, loadCommentThreads, parseAssessment, publishCommentAction, type Assessment, type CommentThread } from "./comments.js";
 
@@ -302,7 +303,7 @@ type TestExecution = "run" | "skip";
 type ReviewAction = "fix" | "comment";
 type ReviewOptions = { testExecution: TestExecution; action: ReviewAction | "check" };
 type PullRequest = { owner: string; repo: string; number: number; url: string };
-type PreparedPullRequest = PullRequest & { head: string; base: string; cwd: string };
+type PreparedPullRequest = PullRequest & PullRequestSummaryContext & { head: string; base: string; cwd: string };
 
 function parsePullRequest(value: string): PullRequest {
 	const match = value.trim().match(/^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)(?:\/(?:files|commits))?\/?(?:[?#][^\s]*)?$/i);
@@ -373,7 +374,10 @@ async function preparePullRequest(pr: PullRequest, cwd: string, remoteUrls: stri
 	}
 	const base = await runGit(["merge-base", baseSha, head], cwd);
 	if (currentHead !== head) await runGit(["checkout", "--detach", head], cwd);
-	return { ...pr, head, base, cwd };
+	return { ...pr, head, base, cwd,
+		title: typeof metadata.title === "string" ? metadata.title : undefined,
+		description: typeof metadata.body === "string" ? metadata.body : undefined,
+	};
 }
 
 function chooseFindingAction(ctx: ExtensionContext, ui: ReviewUI, finding: string, index: number, total: number, action: ReviewAction = "fix"): Promise<string | null | undefined> {
@@ -625,6 +629,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (state.mode === "awaiting-check") {
 				const check = state;
+				if (!check.threads.length) { state = { mode: "idle" }; return; }
 				try {
 					check.assessments.push(parseAssessment(text, check.threads[check.index]!));
 					check.index++;
@@ -695,14 +700,15 @@ export default function (pi: ExtensionAPI) {
 		// A thread belongs to its initial author, not every participant replying.
 		const threads = justMe && login ? context.filter((thread) => thread.comments[0]!.author.toLowerCase() === login.toLowerCase()) : context;
 		if (ui.isDisposed) return;
-		if (!threads.length) { ctx.ui.notify("No matching PR comments to check", "info"); return; }
 		const gitEmail = await tryGit(["config", "user.email"], cwd);
 		const gitName = await tryGit(["config", "user.name"], cwd);
 		if (ui.isDisposed) return;
 		const identity = `Current Git user: ${gitName ?? "unknown"} <${gitEmail ?? "unknown"}>${login ? `; GitHub @${login}` : "; GitHub identity unknown: do not assume any comment author is the current user"}. Checking ${threads.length} comments (including resolved threads).`;
 		state = { mode: "awaiting-check", pullRequest, threads, context, assessments: [], index: 0, identity };
-		ctx.ui.notify(`Checking ${threads.length} PR comment(s)${justMe ? ` opened by @${login}` : " from all authors"}…`, "info");
-		pi.sendUserMessage(`${identity}\n${checkPrompt(pullRequest, threads[0]!, context, 0, threads.length)}`);
+		ctx.ui.notify(threads.length
+			? `Checking ${threads.length} PR comment(s)${justMe ? ` opened by @${login}` : " from all authors"}…`
+			: "No matching PR comments to check; generating PR summary…", "info");
+		pi.sendUserMessage(`${identity}\n${checkPrompt(pullRequest, threads[0], context, 0, threads.length)}`);
 	}
 
 	async function processCommentCheck(ctx: ExtensionContext, ui: ReviewUI, check: Extract<ReviewState, { mode: "awaiting-check" }>): Promise<void> {
@@ -823,6 +829,8 @@ export default function (pi: ExtensionAPI) {
 			datadogAgentWorkspace ? DATADOG_AGENT_SECURITY_REVIEW : undefined,
 			"",
 			"Output requirements:",
+			PR_SUMMARY_REQUIREMENT,
+			'- Put findings under "## Findings" and any overall coverage notes, test results, residual risks, or final patch-correctness verdict under a separate "## Review assessment" section AFTER all findings. Never append review-wide analysis to an individual finding. Keep finding-specific evidence, fixes, and validation inside that finding, using paragraphs, lists, or headings deeper than level three.',
 			"- Sort findings by criticality: Critical, High, Medium, Low, Nit.",
 			"- Use one third-level heading per finding, exactly in this format: ### [Severity] Short title.",
 			"- For each finding, include affected file(s) and line(s) when they can be inferred, concrete evidence, impact, confidence (High/Medium/Low), trigger or preconditions, a recommended fix when possible, and specific validation.",
@@ -844,6 +852,8 @@ export default function (pi: ExtensionAPI) {
 			`Baseline commit: ${base}`,
 			baseOption ? `Baseline reference: ${baseOption[1]}` : undefined,
 			"",
+			pullRequest ? renderPullRequestDescription(pullRequest) : undefined,
+			pullRequest ? "" : undefined,
 			"Branch commits since baseline:",
 			"```",
 			truncate(commitLog, 20_000).text || "[No branch commits found]",

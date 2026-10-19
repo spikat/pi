@@ -1,6 +1,6 @@
 {
   "name": "@spikat/pi-review",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Review Git changes in Pi with local fixes or per-issue inline GitHub PR threads",
   "license": "MIT",
   "type": "module",
@@ -21,6 +21,7 @@
     "web-ui.ts",
     "inspection.ts",
     "findings.ts",
+    "summary.ts",
     "web-command.ts",
     "comments.ts",
     "inline.ts",
