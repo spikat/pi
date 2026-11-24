@@ -141,6 +141,12 @@ The extension also appends the following `pkg/security/`-specific checklist. Det
 >   - Check all map lookups and kernel-derived pointers for nil checks, bounds, alignment, endianness, and lifetime issues.
 >   - Identify verifier-risky changes, unbounded work in hot paths, unsafe map access, architecture-specific assumptions, and incorrect per-CPU map handling.
 >   - Verify behavior on supported architectures and feature variants (linux/windows, amd64/arm64, eBPF/eBPF-less) as applicable.
+> - **Kernel constants and BTFHub sync**
+>   - Kernels without BTF read offsets and struct sizes from `pkg/security/probe/constantfetch/constants_amd64.json` and `constants_arm64.json`, falling back to hand-written values in `pkg/security/probe/constantfetch/fallback.go` when an entry is missing.
+>   - Every constant request lives in `AppendProbeRequestsToFetcher` (`pkg/security/probe/probe_ebpf.go`), which both the agent and the BTFHub generator call. Read every line added to that function: each line registering a constant with the fetcher is a new request, whichever helper or fetcher method it goes through and whether or not it is gated on the kernel version.
+>   - Flag a PR that adds a constant request without adding its name to both `pkg/security/probe/constantfetch/constants_amd64.json` and `constants_arm64.json` (regenerated via the `cws-btfhub-sync` workflow with `base_branch` set to the PR branch; see the `cws-btfhub-sync` skill). Without the sync, `TestOctogonConstants/btfhub-vs-fallback` (which only runs on kernels covered by BTFHub data) fails wherever the fallback returns a value because BTFHub returns the error sentinel; if the constant is in `BTFHubVsFallbackPossiblyMissingConstants`, that sentinel-versus-value case is dropped instead so a wrong fallback value goes unnoticed until a sync gives BTFHub real values to compare against.
+>   - Flag a PR that adds a constant name to `BTFHubVsFallbackPossiblyMissingConstants` (`pkg/security/tests/constants_test.go`) instead of syncing both JSON files.
+>   - Flag a new fallback value in `pkg/security/probe/constantfetch/fallback.go` whose kernel-version boundaries are not backed by the BTFHub data for the covered distributions.
 > - **Runtime safety and lifecycle**
 >   - Look for goroutine, file descriptor, socket, pinned-map, or subscription leaks.
 >   - Review start/stop/reload paths for races, double cleanup, missed cleanup, blocked shutdown, and use-after-close behavior.

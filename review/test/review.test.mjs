@@ -769,6 +769,21 @@ function assertDatadogReviewQuality(text) {
 	assert.match(text, /Do not require serialization or SECL exposure without a concrete consumer need/);
 }
 
+function assertDatadogSecurityBTFHubCriteria(text) {
+	assert.match(text, /Kernel constants and BTFHub sync/);
+	assert.match(text, /AppendProbeRequestsToFetcher/);
+	assert.match(text, /pkg\/security\/probe\/probe_ebpf\.go/);
+	assert.match(text, /pkg\/security\/probe\/constantfetch\/constants_amd64\.json/);
+	assert.match(text, /constants_arm64\.json/);
+	assert.match(text, /pkg\/security\/probe\/constantfetch\/fallback\.go/);
+	assert.match(text, /cws-btfhub-sync/);
+	assert.match(text, /base_branch/);
+	assert.match(text, /TestOctogonConstants\/btfhub-vs-fallback/);
+	assert.match(text, /BTFHubVsFallbackPossiblyMissingConstants/);
+	assert.match(text, /pkg\/security\/tests\/constants_test\.go/);
+	assert.match(text, /kernel-version boundaries/);
+}
+
 for (const mode of ["local", "PR"]) {
 	test(`${mode} reviews include generic quality checks but not Datadog-specific requirements in other repositories`, async (t) => {
 		const result = mode === "PR" ? await setupPR(t) : await setup(t, undefined, {
@@ -779,6 +794,8 @@ for (const mode of ["local", "PR"]) {
 		assert.ok(!prompt.includes("Runtime observability"));
 		assert.ok(!prompt.includes("Event field exposure"));
 		assert.ok(!prompt.includes("SECL"));
+		assert.ok(!prompt.includes("BTFHub"));
+		assert.ok(!prompt.includes("AppendProbeRequestsToFetcher"));
 	});
 }
 
@@ -795,7 +812,9 @@ for (const remote of ["https://github.com/DataDog/datadog-agent.git", "git@githu
 		const prompt = sent[0].text;
 		assertGenericReviewQuality(prompt);
 		assertDatadogReviewQuality(prompt);
+		assertDatadogSecurityBTFHubCriteria(prompt);
 		assert.ok(prompt.indexOf("Runtime observability") < prompt.indexOf("For changes under pkg/security/"), "Agent-wide checks must not be limited to the security checklist");
+		assert.ok(prompt.indexOf("For changes under pkg/security/") < prompt.indexOf("Kernel constants and BTFHub sync"), "BTFHub sync criteria must stay under pkg/security/");
 	});
 }
 
@@ -805,6 +824,7 @@ test("standalone skills preserve the generic/Datadog criteria boundary", () => {
 	assertGenericReviewQuality(generic);
 	assertGenericReviewQuality(datadog);
 	assertDatadogReviewQuality(datadog);
+	assertDatadogSecurityBTFHubCriteria(datadog);
 	for (const skill of [generic, datadog]) {
 		assert.match(skill, /Begin with a `## PR summary` section/);
 		assert.match(skill, /title and description/);
@@ -814,7 +834,10 @@ test("standalone skills preserve the generic/Datadog criteria boundary", () => {
 	assert.ok(!generic.includes("Runtime observability"));
 	assert.ok(!generic.includes("Event field exposure"));
 	assert.ok(!generic.includes("SECL"));
+	assert.ok(!generic.includes("BTFHub"));
+	assert.ok(!generic.includes("AppendProbeRequestsToFetcher"));
 	assert.ok(datadog.indexOf("Runtime observability") < datadog.indexOf("## Additional `pkg/security/` review criteria"));
+	assert.ok(datadog.indexOf("## Additional `pkg/security/` review criteria") < datadog.indexOf("Kernel constants and BTFHub sync"));
 });
 
 const CHECK = "Check comments";
