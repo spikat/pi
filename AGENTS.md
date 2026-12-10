@@ -1,7 +1,8 @@
 # Repository instructions
 
 This repository contains independent npm/Pi packages in `ask/`,
-`commands-whitelist/`, `commit-msg/`, `pr-description/`, `review/`, and `web/`.
+`commands-whitelist/`, `commit-msg/`, `pr-description/`, `review/`,
+`token-cache/`, and `web/`.
 Each directory has its own `package.json`; there is no shared package version.
 
 ## Running tests

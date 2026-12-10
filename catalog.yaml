@@ -29,3 +29,8 @@ extensions:
     path: ./web
     command: /web on
     description: Connect Pi sessions to a local HTTPS live dashboard.
+
+  - id: token-cache
+    path: ./token-cache
+    command: /token-cache
+    description: Cache command-based API key tokens across Pi requests and processes.

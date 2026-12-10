@@ -12,6 +12,7 @@ A collection of personal extensions for [Pi](https://www.npmjs.com/package/@eare
 | [`commands-whitelist`](./commands-whitelist) | `/whitelist` | Asks for confirmation before assistant actions and persists project or user-global command rules. |
 | [`ask`](./ask) | `/ask <prompt>` | Answers a question with read-only project inspection and no file changes. |
 | [`web`](./web) | `/web on` | Connects Pi sessions to a local HTTPS live dashboard. |
+| [`token-cache`](./token-cache) | `/token-cache` | Caches `!command` API key tokens (such as JWTs) across requests and Pi processes. |
 
 ## Install from npm
 
@@ -24,6 +25,7 @@ pi install npm:@spikat/pi-review
 pi install npm:@spikat/pi-commands-whitelist
 pi install npm:@spikat/pi-ask
 pi install npm:@spikat/pi-web
+pi install npm:@spikat/pi-token-cache
 ```
 
 Run the relevant command for each extension you want to install. Use `pi update --extensions` to update installed packages.
@@ -45,6 +47,7 @@ pi -e ./review
 pi -e ./commands-whitelist
 pi -e ./ask
 pi -e ./web
+pi -e ./token-cache
 ```
 
 For project auto-discovery, copy an extension into `.pi/extensions/`:
@@ -82,6 +85,7 @@ Each extension has its own README:
 - [`commands-whitelist/README.md`](./commands-whitelist/README.md)
 - [`ask/README.md`](./ask/README.md)
 - [`web/README.md`](./web/README.md)
+- [`token-cache/README.md`](./token-cache/README.md)
 
 ## License
 

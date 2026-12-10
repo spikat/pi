@@ -1,4 +1,4 @@
-EXTENSIONS := commit-msg pr-description review commands-whitelist ask web
+EXTENSIONS := commit-msg pr-description review commands-whitelist ask web token-cache
 OTP ?=
 PUBLISH_ARGS := --access public $(if $(OTP),--otp=$(OTP))
 
