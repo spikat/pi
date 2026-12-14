@@ -142,10 +142,48 @@ export function checkPrompt(pr: CheckPR, thread: CommentThread | undefined, all:
 		] : ['Return only the "## PR summary" section. There are no matching comment assessments or GitHub actions to generate.']),
 	].join("\n");
 }
+type FencedBlock = { info: string; content: string; closed: boolean };
+
+function extractFencedBlocks(text: string): FencedBlock[] {
+	const blocks: FencedBlock[] = [];
+	let fence: { char: string; length: number; info: string; lines: string[] } | undefined;
+	for (const line of text.split(/\r?\n/)) {
+		if (fence) {
+			const close = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+			if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
+				blocks.push({ info: fence.info, content: fence.lines.join("\n"), closed: true });
+				fence = undefined;
+			} else {
+				fence.lines.push(line);
+			}
+			continue;
+		}
+		const open = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+		if (open) {
+			const marker = open[1]!;
+			const rest = open[2]!;
+			// Per CommonMark, backtick fence info strings cannot contain backticks.
+			if (marker[0] === "`" && rest.includes("`")) continue;
+			fence = { char: marker[0]!, length: marker.length, info: rest.trim(), lines: [] };
+		}
+	}
+	if (fence) blocks.push({ info: fence.info, content: fence.lines.join("\n"), closed: false });
+	return blocks;
+}
+
 export function parseAssessment(text: string, thread: CommentThread): Assessment {
-	const raw = text.match(/```json\s*([\s\S]*?)```/i)?.[1] ?? text.trim();
+	const jsonBlocks = extractFencedBlocks(text).filter((block) => /^json(?:\s|$)/i.test(block.info));
+	let raw: string;
+	if (jsonBlocks.length) {
+		const last = jsonBlocks.at(-1)!;
+		if (!last.closed) throw new Error("Invalid comment assessment; no GitHub actions were taken. Run /review check again.");
+		raw = last.content;
+	} else {
+		raw = text.trim();
+	}
 	const value = JSON.parse(raw);
-	if (value.threadId !== thread.id || !["fixed", "discussion", "partial", "pending"].includes(value.status)
+	if (!value || typeof value !== "object" || Array.isArray(value)
+		|| value.threadId !== thread.id || !["fixed", "discussion", "partial", "pending"].includes(value.status)
 		|| typeof value.evidence !== "string" || !value.evidence.trim() || typeof value.reply !== "string") {
 		throw new Error("Invalid comment assessment; no GitHub actions were taken. Run /review check again.");
 	}

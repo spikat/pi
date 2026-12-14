@@ -4,7 +4,7 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 const fixture = fileURLToPath(new URL("./fixtures/pi.mjs", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@earendil-works/pi-coding-agent": fixture, "@earendil-works/pi-tui": fixture } });
-const { loadCommentThreads, currentGitLogin, publishCommentAction, chooseCommentActions, RESOLVE, REPLY, REOPEN_REPLY, LEAVE } = await jiti.import("../comments.ts");
+const { loadCommentThreads, currentGitLogin, parseAssessment, publishCommentAction, chooseCommentActions, RESOLVE, REPLY, REOPEN_REPLY, LEAVE } = await jiti.import("../comments.ts");
 const pr = { owner: "Example", repo: "repo", number: 42, cwd: "/tmp", head: "a".repeat(40), base: "b".repeat(40), url: "https://github.com/Example/repo/pull/42" };
 function node(id, author = "Test") {
 	return { id, body: "Concern", url: `https://github.com/comment/${id}`, createdAt: "2026-01-01", updatedAt: "2026-01-01", author: { login: author }, commit: { oid: "current" }, originalCommit: { oid: "original" } };
@@ -153,5 +153,92 @@ for (const [status, resolved, reply, expected] of [
 		const thread = { id: "T1", kind: "inline", resolved, comments: [] };
 		const ui = { isDisposed: false, decide: async (_ctx, dialog) => { assert.equal(dialog.options[0], expected); return LEAVE; } };
 		assert.deepEqual(await chooseCommentActions({}, ui, [thread], [{ status, evidence: "Inspected", reply }]), []);
+	});
+}
+
+test("parseAssessment extracts JSON when reply and evidence contain triple-backtick code blocks", () => {
+	const thread = { id: "T1", kind: "inline", resolved: false, comments: [] };
+	const expected = {
+		threadId: "T1",
+		status: "discussion",
+		evidence: "file.go:12 still uses:\n```go\nfunc parse(s string) int {\n\treturn len(s)\n}\n```\ninstead of validating bounds.",
+		reply: "Could we update this to:\n```go\nfunc parse(s string) (int, error) {\n\tif s == \"\" {\n\t\treturn 0, ErrEmpty\n\t}\n\treturn len(s), nil\n}\n```\nOr keep a fallback:\n```\nparse(defaultInput)\n```",
+	};
+	const response = `\`\`\`json\n${JSON.stringify(expected, null, 2)}\n\`\`\``;
+	assert.deepEqual(parseAssessment(response, thread), expected);
+
+	const crlfWithSpaces = `  \`\`\`JSON  \r\n${JSON.stringify(expected, null, 2).replace(/\n/g, "\r\n")}\r\n  \`\`\`  \r\n`;
+	assert.deepEqual(parseAssessment(crlfWithSpaces, thread), expected);
+
+	const fourBackticks = `\`\`\`\`json\n${JSON.stringify(expected, null, 2)}\n\`\`\`\``;
+	assert.deepEqual(parseAssessment(fourBackticks, thread), expected);
+
+	const tildeFence = `~~~json\n${JSON.stringify(expected, null, 2)}\n~~~`;
+	assert.deepEqual(parseAssessment(tildeFence, thread), expected);
+});
+
+test("parseAssessment handles PR summary with code fences and earlier json blocks before the assessment", () => {
+	const thread = { id: "T2", kind: "inline", resolved: false, comments: [] };
+	const expected = {
+		threadId: "T2",
+		status: "partial",
+		evidence: "Checked commit head:\n```go\nreturn nil\n```",
+		reply: "Suggested fix:\n```go\nreturn fmt.Errorf(\"invalid\")\n```",
+	};
+	const response = [
+		"## PR summary",
+		"```go``` snippets are updated in the parser.",
+		"",
+		"```go",
+		"func example() {}",
+		"```",
+		"",
+		"Example config mentioned in the PR:",
+		"```json",
+		'{"timeout": 30, "nested": {"enabled": true}}',
+		"```",
+		"",
+		"````markdown",
+		"```json",
+		'{"not": "an assessment"}',
+		"```",
+		"````",
+		"",
+		"```json",
+		JSON.stringify(expected, null, 2),
+		"```",
+	].join("\n");
+	assert.deepEqual(parseAssessment(response, thread), expected);
+});
+
+test("parseAssessment accepts raw JSON without a code fence, including embedded backticks and CRLF", () => {
+	const thread = { id: "T3", kind: "general", resolved: false, comments: [] };
+	const expected = {
+		threadId: "T3",
+		status: "fixed",
+		evidence: "Verified snippet:\n```json\n{\"ok\":true}\n```\nand:\n```go\nreturn ok\n```",
+		reply: "",
+	};
+	const raw = `  \r\n${JSON.stringify(expected, null, 2).replace(/\n/g, "\r\n")}\r\n  `;
+	assert.deepEqual(parseAssessment(raw, thread), expected);
+});
+
+for (const [name, text, pattern] of [
+	["malformed JSON inside fence", "```json\n{\"threadId\":\"T1\",\"status\":\"fixed\"\n```", SyntaxError],
+	["unclosed json fence", "```json\n{\"threadId\":\"T1\",\"status\":\"fixed\",\"evidence\":\"ok\",\"reply\":\"\"}", /Invalid comment assessment/],
+	["unclosed trailing json fence after earlier valid json in summary",
+		"## PR summary\n```json\n{\"threadId\":\"T1\",\"status\":\"fixed\",\"evidence\":\"quoted\",\"reply\":\"\"}\n```\n\n```json\n{\"threadId\":\"T1\",\"status\":\"partial\",\"evidence\":\"truncated",
+		/Invalid comment assessment/],
+	["null JSON value", "```json\nnull\n```", /Invalid comment assessment/],
+	["array JSON value", "```json\n[]\n```", /Invalid comment assessment/],
+	["mismatched threadId", "```json\n{\"threadId\":\"OTHER\",\"status\":\"fixed\",\"evidence\":\"ok\",\"reply\":\"\"}\n```", /Invalid comment assessment/],
+	["invalid status", "```json\n{\"threadId\":\"T1\",\"status\":\"resolved\",\"evidence\":\"ok\",\"reply\":\"\"}\n```", /Invalid comment assessment/],
+	["blank evidence", "```json\n{\"threadId\":\"T1\",\"status\":\"fixed\",\"evidence\":\"   \",\"reply\":\"\"}\n```", /Invalid comment assessment/],
+	["non-string reply", "```json\n{\"threadId\":\"T1\",\"status\":\"fixed\",\"evidence\":\"ok\",\"reply\":null}\n```", /Invalid comment assessment/],
+	["prose without json fence", "## PR summary\n```go\nfunc f() {}\n```\nNo assessment provided.", SyntaxError],
+]) {
+	test(`parseAssessment rejects ${name}`, () => {
+		const thread = { id: "T1", kind: "inline", resolved: false, comments: [] };
+		assert.throws(() => parseAssessment(text, thread), pattern);
 	});
 }
