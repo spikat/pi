@@ -34,6 +34,7 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 		const groupByProvider = new Map<string, ProviderCommandGroup>();
 		/** Providers currently overlaid via `pi.registerProvider` (`providerId -> envVar`). */
 		const registeredProviders = new Map<string, string>();
+		const lastNotifiedErrors = new Map<string, { message: string; atMs: number }>();
 		const nowSec = options.nowSec ?? (() => Math.floor(Date.now() / 1000));
 
 		let shutdownController = new AbortController();
@@ -56,6 +57,13 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 				pi.unregisterProvider(providerId);
 			} catch {
 				// Ignore if Pi already removed the provider.
+			}
+		}
+
+		function clearGroupOverlay(group: ProviderCommandGroup): void {
+			delete targetEnv[group.envVar];
+			for (const providerId of group.providerIds) {
+				unregisterOverlay(providerId);
 			}
 		}
 
@@ -98,11 +106,14 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 				}
 			}
 
-			// Synchronously attach any group that already has a valid token in memory or on disk.
+			// Synchronously attach any group that already has a valid token in memory or on disk,
+			// and remove overlays for any group whose token has expired.
 			for (const group of groupsByKey.values()) {
 				const valid = manager.peekValidSync(group.key);
 				if (valid) {
 					applyEntry(group, valid);
+				} else {
+					clearGroupOverlay(group);
 				}
 			}
 		}
@@ -117,21 +128,31 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 					signal: shutdownController.signal,
 				});
 				if (entry) {
+					lastNotifiedErrors.delete(group.key);
 					applyEntry(group, entry);
 					return entry;
 				}
 				// Non-cacheable opaque token when fallbackTtlSec === 0: leave models.json intact.
-				for (const providerId of group.providerIds) {
-					unregisterOverlay(providerId);
-				}
+				clearGroupOverlay(group);
 				return undefined;
 			} catch (err: unknown) {
 				if (shutdownController.signal.aborted) return undefined;
+				if (!manager.peekValidSync(group.key)) {
+					clearGroupOverlay(group);
+				}
 				const message = err instanceof Error ? err.message : String(err);
-				opts?.notifyCtx?.ui?.notify?.(
-					`token-cache: failed to refresh token for ${group.providerIds.join(", ")}: ${message}`,
-					"warning",
-				);
+				const nowMs = Date.now();
+				const dedupeWindowMs = Math.max(manager.failureCooldownMs, 5_000);
+				const prev = lastNotifiedErrors.get(group.key);
+				const shouldNotify =
+					opts?.forceRefresh === true || !prev || prev.message !== message || nowMs - prev.atMs >= dedupeWindowMs;
+				if (shouldNotify && opts?.notifyCtx?.ui?.notify) {
+					lastNotifiedErrors.set(group.key, { message, atMs: nowMs });
+					opts.notifyCtx.ui.notify(
+						`token-cache: failed to refresh token for ${group.providerIds.join(", ")}: ${message}`,
+						"warning",
+					);
+				}
 				return undefined;
 			}
 		}
@@ -139,6 +160,7 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 		async function refreshNeededGroups(opts?: {
 			activeProvider?: string;
 			notifyCtx?: ExtensionContext;
+			proactiveOnly?: boolean;
 		}): Promise<void> {
 			syncConfig();
 			const activeGroup = opts?.activeProvider ? groupByProvider.get(opts.activeProvider) : undefined;
@@ -146,10 +168,15 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 
 			await Promise.all(
 				targets.map(async (group) => {
+					const valid = manager.peekValidSync(group.key);
 					if (!manager.needsRefresh(group.key)) {
 						// Still ensure env var and overlay are applied (e.g. new provider after /refresh-models).
-						const valid = manager.peekValidSync(group.key);
 						if (valid) applyEntry(group, valid);
+						return;
+					}
+					// Background timers only proactively renew still-valid tokens inside their
+					// refresh window, avoiding thundering herds from idle sessions when expired.
+					if (opts?.proactiveOnly && !valid) {
 						return;
 					}
 					await ensureGroupFresh(group, { notifyCtx: opts?.notifyCtx });
@@ -161,7 +188,7 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 			if (backgroundTimer || backgroundIntervalMs <= 0) return;
 			backgroundTimer = setInterval(() => {
 				if (shutdownController.signal.aborted) return;
-				void refreshNeededGroups();
+				void refreshNeededGroups({ proactiveOnly: true });
 			}, backgroundIntervalMs);
 			backgroundTimer.unref?.();
 		}
@@ -294,8 +321,9 @@ export function createTokenCacheExtension(options: TokenCacheExtensionOptions = 
 				if (sub === "clear") {
 					syncConfig();
 					const removed = manager.clear();
+					lastNotifiedErrors.clear();
 					for (const group of groupsByKey.values()) {
-						delete targetEnv[group.envVar];
+						clearGroupOverlay(group);
 					}
 					for (const providerId of [...registeredProviders.keys()]) {
 						unregisterOverlay(providerId);

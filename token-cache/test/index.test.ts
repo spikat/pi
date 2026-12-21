@@ -21,6 +21,8 @@ function createHarness(opts: {
 	cacheDir: string;
 	nowSec: () => number;
 	executor: (command: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+	backgroundCheckIntervalMs?: number;
+	failureCooldownMs?: number;
 }) {
 	const handlers = new Map<string, Handler>();
 	const registered = new Map<string, { apiKey?: string }>();
@@ -34,7 +36,8 @@ function createHarness(opts: {
 		cacheDir: opts.cacheDir,
 		nowSec: opts.nowSec,
 		executor: (cmd) => opts.executor(cmd),
-		backgroundCheckIntervalMs: 0,
+		backgroundCheckIntervalMs: opts.backgroundCheckIntervalMs ?? 0,
+		failureCooldownMs: opts.failureCooldownMs,
 		targetEnv,
 	});
 
@@ -200,6 +203,115 @@ test("cold cache stays unregistered until async refresh succeeds, then overlays 
 		await h.command.handler("clear", h.makeCtx("gw-openai"));
 		assert.equal(h.targetEnv[envVar], undefined);
 		assert.equal(h.registered.size, 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("expired overlay is cleared on failure, back-to-back hooks deduplicate errors, and manual refresh recovers", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-token-cache-ext-"));
+	const modelsPath = join(dir, "models.json");
+	const cacheDir = join(dir, "cache");
+	try {
+		let now = 1_700_000_000;
+		const cmd = "my-auth-cli token";
+		const key = hashCommand(cmd);
+		const envVar = envVarForCommandKey(key);
+		let execCalls = 0;
+		let shouldFail = false;
+
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"gw-openai": { apiKey: `!${cmd}` },
+				},
+			}),
+			"utf8",
+		);
+
+		const h = createHarness({
+			modelsJsonPath: modelsPath,
+			cacheDir,
+			nowSec: () => now,
+			failureCooldownMs: 10_000,
+			executor: async () => {
+				execCalls++;
+				if (shouldFail) throw new Error("Token command timed out after 30000ms");
+				return { stdout: makeJwt(now + 3600, `call-${execCalls}`), stderr: "", exitCode: 0 };
+			},
+		});
+
+		await h.handlers.get("before_agent_start")!({}, h.makeCtx("gw-openai"));
+		assert.equal(execCalls, 1);
+		assert.equal(h.registered.has("gw-openai"), true);
+		assert.ok(h.targetEnv[envVar]);
+
+		// Expire the token and fail refresh: before_agent_start + context should only run executor once
+		// and emit a single warning while clearing the expired overlay.
+		now += 4000;
+		shouldFail = true;
+		const ctx = h.makeCtx("gw-openai");
+		await h.handlers.get("before_agent_start")!({}, ctx);
+		await h.handlers.get("context")!({}, ctx);
+
+		assert.equal(execCalls, 2);
+		assert.equal(h.registered.has("gw-openai"), false, "expired overlay must be unregistered");
+		assert.equal(h.targetEnv[envVar], undefined, "expired env var must be cleared");
+		const warnings = h.notifications.filter((n) => n.level === "warning");
+		assert.equal(warnings.length, 1, "back-to-back hooks should not spam duplicate warnings");
+		assert.match(warnings[0].message, /Token command timed out after 30000ms/);
+
+		// Manual /token-cache refresh bypasses cooldown and restores the overlay once auth works again.
+		shouldFail = false;
+		await h.command.handler("refresh", ctx);
+		assert.equal(execCalls, 3);
+		assert.equal(h.registered.has("gw-openai"), true);
+		assert.ok(h.targetEnv[envVar]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("background timer only proactively refreshes still-valid tokens, not already-expired tokens", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-token-cache-ext-"));
+	const modelsPath = join(dir, "models.json");
+	const cacheDir = join(dir, "cache");
+	try {
+		const now = 1_700_000_000;
+		const cmd = "my-auth-cli token";
+		let execCalls = 0;
+
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"gw-openai": { apiKey: `!${cmd}` },
+				},
+			}),
+			"utf8",
+		);
+
+		const h = createHarness({
+			modelsJsonPath: modelsPath,
+			cacheDir,
+			nowSec: () => now,
+			backgroundCheckIntervalMs: 30,
+			failureCooldownMs: 0,
+			executor: async () => {
+				execCalls++;
+				throw new Error("VPN disconnected");
+			},
+		});
+
+		try {
+			// session_start warms once; subsequent background timer ticks must NOT hammer an expired/cold token.
+			h.handlers.get("session_start")!({}, h.makeCtx("gw-openai"));
+			await new Promise((r) => setTimeout(r, 150));
+			assert.equal(execCalls, 1, "background timer must not repeatedly run failing command for cold/expired token");
+		} finally {
+			h.handlers.get("session_shutdown")!({}, h.makeCtx("gw-openai"));
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

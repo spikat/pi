@@ -1,6 +1,6 @@
 {
   "name": "@spikat/pi-token-cache",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cache command-based API key tokens (such as JWTs) across Pi requests and processes",
   "license": "MIT",
   "type": "module",

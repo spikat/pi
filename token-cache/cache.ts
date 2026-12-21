@@ -20,15 +20,25 @@ import { computeTokenSchedule, decodeJwtExp, extractToken, type TokenKind } from
 export const DEFAULT_REFRESH_MARGIN_SEC = 300;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 export const DEFAULT_FALLBACK_TTL_SEC = 300;
+export const DEFAULT_FAILURE_COOLDOWN_MS = 15_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const KILL_GRACE_MS = 1_500;
+const FORCE_SETTLE_GRACE_MS = 1_000;
+const STDIO_DRAIN_GRACE_MS = 250;
 const EMPTY_LOCK_GRACE_MS = 2_000;
+const MAX_ERROR_MESSAGE_CHARS = 500;
 
 export interface CacheEntry {
 	token: string;
 	kind: TokenKind;
 	expiresAt: number;
 	refreshAt: number;
+}
+
+export interface CacheErrorEntry {
+	failedAtMs: number;
+	retryAfterMs: number;
+	message: string;
 }
 
 export interface CommandResult {
@@ -65,6 +75,7 @@ export interface TokenCacheManagerOptions {
 	refreshMarginSec?: number;
 	commandTimeoutMs?: number;
 	fallbackTtlSec?: number;
+	failureCooldownMs?: number;
 	lockWaitTimeoutMs?: number;
 	lockStaleMs?: number;
 	nowSec?: () => number;
@@ -146,6 +157,10 @@ export function lockFilePath(cacheDir: string, key: string): string {
 	return join(cacheDir, `${key}.lock`);
 }
 
+export function errorFilePath(cacheDir: string, key: string): string {
+	return join(cacheDir, `${key}.error`);
+}
+
 /**
  * Synchronously read and validate a cached token file.
  * Returns undefined on missing, corrupt, symlinked, or insecure files.
@@ -199,16 +214,8 @@ export function readCacheFileSync(filePath: string): CacheEntry | undefined {
 	};
 }
 
-/**
- * Atomically persist a cache entry with `0600` permissions via a unique
- * `O_EXCL` temp file followed by `rename`.
- */
-export function writeCacheFileAtomic(cacheDir: string, key: string, entry: CacheEntry): void {
-	ensureSecureDir(cacheDir);
-	const target = cacheFilePath(cacheDir, key);
+function writeFileAtomicSecure(target: string, payload: string): void {
 	const tmp = `${target}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
-	const payload = `${Math.floor(entry.expiresAt)}\n${Math.floor(entry.refreshAt)}\n${entry.kind}\n${entry.token}\n`;
-
 	let fd: number | undefined;
 	try {
 		const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
@@ -234,6 +241,75 @@ export function writeCacheFileAtomic(cacheDir: string, key: string, entry: Cache
 	}
 }
 
+/**
+ * Atomically persist a cache entry with `0600` permissions via a unique
+ * `O_EXCL` temp file followed by `rename`.
+ */
+export function writeCacheFileAtomic(cacheDir: string, key: string, entry: CacheEntry): void {
+	ensureSecureDir(cacheDir);
+	const target = cacheFilePath(cacheDir, key);
+	const payload = `${Math.floor(entry.expiresAt)}\n${Math.floor(entry.refreshAt)}\n${entry.kind}\n${entry.token}\n`;
+	writeFileAtomicSecure(target, payload);
+}
+
+/**
+ * Synchronously read and validate a shared cross-process error record.
+ */
+export function readErrorFileSync(filePath: string): CacheErrorEntry | undefined {
+	let st;
+	try {
+		st = lstatSync(filePath);
+	} catch {
+		return undefined;
+	}
+	if (st.isSymbolicLink() || !st.isFile()) return undefined;
+	if (isPosix) {
+		const uid = currentUid();
+		if (uid !== undefined && st.uid !== uid) return undefined;
+		if ((st.mode & 0o077) !== 0) return undefined;
+	}
+
+	let raw: string;
+	try {
+		raw = readFileSync(filePath, "utf8");
+	} catch {
+		return undefined;
+	}
+
+	const lines = raw.split(/\r?\n/);
+	if (lines.length < 3) return undefined;
+
+	const failedAtMs = Number(lines[0]);
+	const retryAfterMs = Number(lines[1]);
+	const message = lines[2]?.trim();
+
+	if (!Number.isFinite(failedAtMs) || failedAtMs <= 0) return undefined;
+	if (!Number.isFinite(retryAfterMs) || retryAfterMs < failedAtMs) return undefined;
+	if (!message) return undefined;
+
+	return { failedAtMs, retryAfterMs, message };
+}
+
+/**
+ * Atomically persist a shared cross-process error record (`0600`) so waiting
+ * Pi processes fail fast with the real error instead of re-running a failing command.
+ */
+export function writeErrorFileAtomic(cacheDir: string, key: string, entry: CacheErrorEntry): void {
+	ensureSecureDir(cacheDir);
+	const target = errorFilePath(cacheDir, key);
+	const sanitized = entry.message.replace(/[\r\n\0]+/g, " ").trim().slice(0, MAX_ERROR_MESSAGE_CHARS) || "Token refresh failed";
+	const payload = `${Math.floor(entry.failedAtMs)}\n${Math.floor(entry.retryAfterMs)}\n${sanitized}\n`;
+	writeFileAtomicSecure(target, payload);
+}
+
+function removeErrorFileSync(cacheDir: string, key: string): void {
+	try {
+		unlinkSync(errorFilePath(cacheDir, key));
+	} catch {
+		// Already absent.
+	}
+}
+
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted) {
 		return Promise.reject(signal.reason ?? new Error("Aborted"));
@@ -247,9 +323,30 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 			signal?.removeEventListener("abort", onAbort);
 			resolve();
 		}, ms);
-		timer.unref?.();
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
+}
+
+function describeLockOwner(lockPath: string): string {
+	try {
+		const st = lstatSync(lockPath);
+		if (st.isSymbolicLink() || !st.isFile()) return "";
+		const lines = readFileSync(lockPath, "utf8").split(/\r?\n/);
+		const pid = Number(lines[0]);
+		const createdAt = Number(lines[1]);
+		const nowMs = Date.now();
+		const ageMs =
+			Number.isFinite(createdAt) && createdAt > 0 && createdAt <= nowMs + 5_000
+				? nowMs - createdAt
+				: nowMs - st.mtimeMs;
+		const ageSec = Math.max(0, Math.round(ageMs / 1000));
+		if (Number.isInteger(pid) && pid > 0) {
+			return `, held by PID ${pid} for ${ageSec}s`;
+		}
+		return `, age ${ageSec}s`;
+	} catch {
+		return "";
+	}
 }
 
 function tryBreakStaleLock(lockPath: string, lockStaleMs: number): boolean {
@@ -270,18 +367,25 @@ function tryBreakStaleLock(lockPath: string, lockStaleMs: number): boolean {
 		return false;
 	}
 
-	const ageMs = Date.now() - st.mtimeMs;
+	const nowMs = Date.now();
+	const ageMs = nowMs - st.mtimeMs;
 	const lines = content.split(/\r?\n/);
 	const pid = Number(lines[0]);
 	const createdAt = Number(lines[1]);
 
-	const hasValidHeader = Number.isInteger(pid) && pid > 0 && Number.isFinite(createdAt) && createdAt > 0;
+	const hasValidHeader =
+		Number.isInteger(pid) && pid > 0 && Number.isFinite(createdAt) && createdAt > 0 && createdAt <= nowMs + 5_000;
 	const isEmptyAndOld = !hasValidHeader && ageMs > EMPTY_LOCK_GRACE_MS;
 	const isOwnerDead = hasValidHeader && !isProcessAlive(pid);
-	const isExpired = (hasValidHeader && Date.now() - createdAt > lockStaleMs) || ageMs > lockStaleMs;
+	const isExpired = (hasValidHeader && nowMs - createdAt > lockStaleMs) || ageMs > lockStaleMs;
 
 	if (isEmptyAndOld || isOwnerDead || isExpired) {
 		try {
+			// Verify the lockfile inode has not already been replaced by another waiter.
+			const current = lstatSync(lockPath);
+			if (isPosix && st.ino > 0 && current.ino !== st.ino) {
+				return false;
+			}
 			unlinkSync(lockPath);
 		} catch {
 			// Another waiter may have already removed it.
@@ -330,6 +434,11 @@ export async function withFileLock<T>(
 				} catch {
 					// ignore
 				}
+				try {
+					unlinkSync(lockPath);
+				} catch {
+					// ignore
+				}
 			}
 			const code = (err as NodeJS.ErrnoException)?.code;
 			if (code !== "EEXIST") throw err;
@@ -342,7 +451,8 @@ export async function withFileLock<T>(
 			}
 
 			if (Date.now() >= deadline) {
-				throw new Error(`Timed out waiting for token cache lock (${lockPath})`);
+				const ownerDetail = describeLockOwner(lockPath);
+				throw new Error(`Timed out waiting for token cache lock (${lockPath}${ownerDetail})`);
 			}
 
 			const jitterMs = 40 + Math.floor(Math.random() * 60);
@@ -414,38 +524,102 @@ export function executeTokenCommand(
 		let timedOut = false;
 		let aborted = false;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let postExitTimer: ReturnType<typeof setTimeout> | undefined;
+		let forceSettleTimer: ReturnType<typeof setTimeout> | undefined;
 
-		const terminateTree = () => {
-			if (!child.pid) return;
-			if (isPosix) {
-				try {
-					process.kill(-child.pid, "SIGTERM");
-				} catch {
-					// Already exited.
-				}
-				if (!killTimer) {
-					killTimer = setTimeout(() => {
-						try {
-							if (child.pid) process.kill(-child.pid, "SIGKILL");
-						} catch {
-							// Already exited.
-						}
-					}, KILL_GRACE_MS);
-					killTimer.unref?.();
-				}
-			} else {
-				try {
-					child.kill("SIGTERM");
-				} catch {
-					// Already exited.
-				}
+		const destroyStdio = () => {
+			try {
+				child.stdout?.destroy();
+			} catch {
+				// ignore
+			}
+			try {
+				child.stderr?.destroy();
+			} catch {
+				// ignore
 			}
 		};
 
 		const cleanup = () => {
 			clearTimeout(timeoutTimer);
 			if (killTimer) clearTimeout(killTimer);
+			if (postExitTimer) clearTimeout(postExitTimer);
+			if (forceSettleTimer) clearTimeout(forceSettleTimer);
 			options.signal?.removeEventListener("abort", onAbort);
+		};
+
+		const finalize = (code: number | null, sig: NodeJS.Signals | null) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+
+			if (aborted) {
+				reject(new Error("Token command aborted"));
+				return;
+			}
+			if (timedOut) {
+				reject(new Error(`Token command timed out after ${options.timeoutMs}ms`));
+				return;
+			}
+			if (code !== 0) {
+				const detail = stderr.trim().slice(0, 200);
+				reject(
+					new Error(
+						`Token command failed (exit ${code ?? "null"}${sig ? `, signal ${sig}` : ""})${detail ? `: ${detail}` : ""}`,
+					),
+				);
+				return;
+			}
+			resolve({ stdout, stderr, exitCode: code });
+		};
+
+		const terminateTree = () => {
+			if (child.pid) {
+				if (isPosix) {
+					try {
+						process.kill(-child.pid, "SIGTERM");
+					} catch {
+						// Already exited.
+					}
+					if (!killTimer) {
+						killTimer = setTimeout(() => {
+							try {
+								if (child.pid) process.kill(-child.pid, "SIGKILL");
+							} catch {
+								// Already exited.
+							}
+						}, KILL_GRACE_MS);
+						killTimer.unref?.();
+					}
+				} else {
+					try {
+						child.kill("SIGTERM");
+					} catch {
+						// Already exited.
+					}
+					if (!killTimer) {
+						killTimer = setTimeout(() => {
+							try {
+								child.kill("SIGKILL");
+							} catch {
+								// Already exited.
+							}
+						}, KILL_GRACE_MS);
+						killTimer.unref?.();
+					}
+				}
+			}
+
+			// Guarantee settlement even if a detached/setsid grandchild keeps stdio pipes open
+			// or the child refuses to exit promptly after SIGKILL.
+			if (!forceSettleTimer) {
+				forceSettleTimer = setTimeout(() => {
+					destroyStdio();
+					child.unref?.();
+					finalize(null, "SIGKILL");
+				}, KILL_GRACE_MS + FORCE_SETTLE_GRACE_MS);
+				forceSettleTimer.unref?.();
+			}
 		};
 
 		const onAbort = () => {
@@ -487,32 +661,31 @@ export function executeTokenCommand(
 			if (settled) return;
 			settled = true;
 			cleanup();
+			destroyStdio();
 			reject(err);
 		});
 
-		child.on("close", (code, sig) => {
+		child.on("exit", (code, sig) => {
 			if (settled) return;
-			settled = true;
-			cleanup();
+			if (aborted || timedOut) {
+				destroyStdio();
+				finalize(code, sig);
+				return;
+			}
+			// If an escaped background grandchild inherited stdout/stderr pipes, `close`
+			// may never fire even after the shell exited. Allow buffered pipe data to drain,
+			// then close the pipes and settle so the lock is never leaked.
+			if (!postExitTimer) {
+				postExitTimer = setTimeout(() => {
+					destroyStdio();
+					finalize(code, sig);
+				}, STDIO_DRAIN_GRACE_MS);
+				postExitTimer.unref?.();
+			}
+		});
 
-			if (aborted) {
-				reject(new Error("Token command aborted"));
-				return;
-			}
-			if (timedOut) {
-				reject(new Error(`Token command timed out after ${options.timeoutMs}ms`));
-				return;
-			}
-			if (code !== 0) {
-				const detail = stderr.trim().slice(0, 200);
-				reject(
-					new Error(
-						`Token command failed (exit ${code ?? "null"}${sig ? `, signal ${sig}` : ""})${detail ? `: ${detail}` : ""}`,
-					),
-				);
-				return;
-			}
-			resolve({ stdout, stderr, exitCode: code });
+		child.on("close", (code, sig) => {
+			finalize(code, sig);
 		});
 	});
 }
@@ -525,10 +698,16 @@ function parsePositiveIntEnv(value: string | undefined, fallback: number, allowZ
 	return Math.floor(n);
 }
 
+interface RefreshOutcome {
+	entry?: CacheEntry;
+	staleFallbackError?: Error;
+}
+
 interface InternalKeyState {
 	entry?: CacheEntry;
-	inFlight?: Promise<CacheEntry | undefined>;
+	inFlight?: Promise<RefreshOutcome>;
 	lastError?: string;
+	lastFailureAtNowSec?: number;
 	nonCacheable: boolean;
 	stats: TokenCacheStats;
 }
@@ -542,9 +721,11 @@ export class TokenCacheManager {
 	readonly refreshMarginSec: number;
 	readonly commandTimeoutMs: number;
 	readonly fallbackTtlSec: number;
+	readonly failureCooldownMs: number;
 	private readonly lockWaitTimeoutMs: number;
 	private readonly lockStaleMs: number;
 	private readonly nowSec: () => number;
+	private readonly hasCustomClock: boolean;
 	private readonly executor: CommandExecutor;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly states = new Map<string, InternalKeyState>();
@@ -558,10 +739,29 @@ export class TokenCacheManager {
 			options.commandTimeoutMs ?? parsePositiveIntEnv(this.env.PI_TOKEN_CACHE_TIMEOUT_MS, DEFAULT_COMMAND_TIMEOUT_MS);
 		this.fallbackTtlSec =
 			options.fallbackTtlSec ?? parsePositiveIntEnv(this.env.PI_TOKEN_CACHE_FALLBACK_TTL_SEC, DEFAULT_FALLBACK_TTL_SEC, true);
-		this.lockWaitTimeoutMs = options.lockWaitTimeoutMs ?? this.commandTimeoutMs + 5_000;
-		this.lockStaleMs = options.lockStaleMs ?? this.commandTimeoutMs + 10_000;
+		this.failureCooldownMs =
+			options.failureCooldownMs ??
+			parsePositiveIntEnv(this.env.PI_TOKEN_CACHE_FAILURE_COOLDOWN_MS, DEFAULT_FAILURE_COOLDOWN_MS, true);
+		this.lockStaleMs = options.lockStaleMs ?? this.commandTimeoutMs + 5_000;
+		this.lockWaitTimeoutMs = options.lockWaitTimeoutMs ?? this.lockStaleMs + 5_000;
+		this.hasCustomClock = options.nowSec !== undefined;
 		this.nowSec = options.nowSec ?? (() => Math.floor(Date.now() / 1000));
 		this.executor = options.executor ?? executeTokenCommand;
+	}
+
+	private isCooldownActive(record: CacheErrorEntry, state: InternalKeyState): boolean {
+		if (this.failureCooldownMs <= 0) return false;
+		const nowMs = Date.now();
+		if (record.failedAtMs > nowMs + 60_000) return false;
+		if (nowMs >= record.retryAfterMs) return false;
+		if (
+			this.hasCustomClock &&
+			state.lastFailureAtNowSec !== undefined &&
+			(this.nowSec() - state.lastFailureAtNowSec) * 1000 >= this.failureCooldownMs
+		) {
+			return false;
+		}
+		return true;
 	}
 
 	private stateFor(key: string): InternalKeyState {
@@ -614,9 +814,16 @@ export class TokenCacheManager {
 			disk && (!state.entry || disk.expiresAt > state.entry.expiresAt)
 				? disk
 				: state.entry;
+		let lastError = state.lastError;
+		if (!lastError) {
+			const diskError = readErrorFileSync(errorFilePath(this.cacheDir, key));
+			if (diskError && this.isCooldownActive(diskError, state)) {
+				lastError = diskError.message;
+			}
+		}
 		return {
 			entry,
-			lastError: state.lastError,
+			lastError,
 			nonCacheable: state.nonCacheable,
 			inFlight: state.inFlight !== undefined,
 			stats: { ...state.stats },
@@ -647,6 +854,7 @@ export class TokenCacheManager {
 			if (disk && now < disk.refreshAt) {
 				state.entry = disk;
 				state.lastError = undefined;
+				state.lastFailureAtNowSec = undefined;
 				state.stats.fileHits++;
 				return disk;
 			}
@@ -654,7 +862,24 @@ export class TokenCacheManager {
 
 		if (state.inFlight) {
 			state.stats.coalesced++;
-			return state.inFlight;
+			const outcome = await state.inFlight;
+			if (forceRefresh && outcome.staleFallbackError) {
+				throw outcome.staleFallbackError;
+			}
+			return outcome.entry;
+		}
+
+		if (!forceRefresh) {
+			const diskError = readErrorFileSync(errorFilePath(this.cacheDir, key));
+			if (diskError && this.isCooldownActive(diskError, state)) {
+				state.lastError = diskError.message;
+				const stale = this.peekValidSync(key);
+				if (stale) {
+					state.stats.staleFallbacks++;
+					return stale;
+				}
+				throw new Error(diskError.message);
+			}
 		}
 
 		const run = this.refreshUnderLock(key, command, state, {
@@ -663,7 +888,8 @@ export class TokenCacheManager {
 		});
 		state.inFlight = run;
 		try {
-			return await run;
+			const outcome = await run;
+			return outcome.entry;
 		} finally {
 			if (state.inFlight === run) {
 				state.inFlight = undefined;
@@ -676,9 +902,10 @@ export class TokenCacheManager {
 		command: string,
 		state: InternalKeyState,
 		options: { forceRefresh: boolean; signal?: AbortSignal },
-	): Promise<CacheEntry | undefined> {
+	): Promise<RefreshOutcome> {
+		const waitStartedAt = Date.now();
 		try {
-			const result = await withFileLock<CacheEntry | undefined>(
+			const result = await withFileLock<RefreshOutcome>(
 				this.cacheDir,
 				key,
 				{
@@ -692,65 +919,104 @@ export class TokenCacheManager {
 							if (disk && this.nowSec() < disk.refreshAt) {
 								state.entry = disk;
 								state.lastError = undefined;
+								state.lastFailureAtNowSec = undefined;
 								state.stats.fileHits++;
-								return disk;
+								return { entry: disk };
+							}
+							const diskError = readErrorFileSync(errorFilePath(this.cacheDir, key));
+							if (
+								diskError &&
+								(diskError.failedAtMs >= waitStartedAt || this.isCooldownActive(diskError, state))
+							) {
+								throw new Error(diskError.message);
 							}
 							return undefined;
 						},
 				},
 				async () => {
-					// Double-checked locking: re-read disk cache after acquiring the lock.
+					// Double-checked locking: re-read disk cache and recent errors after acquiring the lock.
 					if (!options.forceRefresh) {
 						const disk = readCacheFileSync(cacheFilePath(this.cacheDir, key));
 						if (disk && this.nowSec() < disk.refreshAt) {
 							state.entry = disk;
 							state.lastError = undefined;
+							state.lastFailureAtNowSec = undefined;
 							state.stats.fileHits++;
-							return disk;
+							return { entry: disk };
+						}
+						const diskError = readErrorFileSync(errorFilePath(this.cacheDir, key));
+						if (
+							diskError &&
+							(diskError.failedAtMs >= waitStartedAt || this.isCooldownActive(diskError, state))
+						) {
+							throw new Error(diskError.message);
 						}
 					}
 
-					const execResult = await this.executor(command, {
-						timeoutMs: this.commandTimeoutMs,
-						signal: options.signal,
-						env: this.env,
-					});
+					let entry: CacheEntry | undefined;
+					try {
+						const execResult = await this.executor(command, {
+							timeoutMs: this.commandTimeoutMs,
+							signal: options.signal,
+							env: this.env,
+						});
 
-					const token = extractToken(execResult.stdout);
-					if (!token) {
-						throw new Error("Token command returned empty output");
+						const token = extractToken(execResult.stdout);
+						if (!token) {
+							throw new Error("Token command returned empty output");
+						}
+
+						const schedule = computeTokenSchedule(token, this.nowSec(), {
+							refreshMarginSec: this.refreshMarginSec,
+							fallbackTtlSec: this.fallbackTtlSec,
+						});
+						if (!schedule) {
+							state.nonCacheable = true;
+							state.lastError = undefined;
+							state.lastFailureAtNowSec = undefined;
+							removeErrorFileSync(this.cacheDir, key);
+							return { entry: undefined };
+						}
+
+						entry = {
+							token: schedule.token,
+							kind: schedule.kind,
+							expiresAt: schedule.expiresAt,
+							refreshAt: schedule.refreshAt,
+						};
+					} catch (execErr: unknown) {
+						if (!options.signal?.aborted) {
+							const failedAtMs = Date.now();
+							const message = execErr instanceof Error ? execErr.message : String(execErr);
+							try {
+								writeErrorFileAtomic(this.cacheDir, key, {
+									failedAtMs,
+									retryAfterMs: failedAtMs + this.failureCooldownMs,
+									message,
+								});
+							} catch {
+								// Do not mask the underlying command error.
+							}
+						}
+						throw execErr;
 					}
-
-					const schedule = computeTokenSchedule(token, this.nowSec(), {
-						refreshMarginSec: this.refreshMarginSec,
-						fallbackTtlSec: this.fallbackTtlSec,
-					});
-					if (!schedule) {
-						state.nonCacheable = true;
-						state.lastError = undefined;
-						return undefined;
-					}
-
-					const entry: CacheEntry = {
-						token: schedule.token,
-						kind: schedule.kind,
-						expiresAt: schedule.expiresAt,
-						refreshAt: schedule.refreshAt,
-					};
 
 					writeCacheFileAtomic(this.cacheDir, key, entry);
+					removeErrorFileSync(this.cacheDir, key);
 					state.entry = entry;
 					state.nonCacheable = false;
 					state.lastError = undefined;
+					state.lastFailureAtNowSec = undefined;
 					state.stats.refreshes++;
-					return entry;
+					return { entry };
 				},
 			);
 			return result;
 		} catch (err: unknown) {
-			const message = err instanceof Error ? err.message : String(err);
+			const error = err instanceof Error ? err : new Error(String(err));
 			state.stats.errors++;
-			state.lastError = message;
+			state.lastError = error.message;
+			state.lastFailureAtNowSec = this.nowSec();
 
 			// Stale-while-error: if we still have a non-expired token (e.g. inside the
 			// 5-minute refresh window), keep using it instead of failing the request.
@@ -758,17 +1024,17 @@ export class TokenCacheManager {
 				const stale = this.peekValidSync(key);
 				if (stale) {
 					state.stats.staleFallbacks++;
-					return stale;
+					return { entry: stale, staleFallbackError: error };
 				}
 			}
 
-			throw err;
+			throw error;
 		}
 	}
 
 	/**
-	 * Remove cached token(s) from memory and disk.
-	 * Returns the number of disk cache files removed.
+	 * Remove cached token(s) and error records from memory and disk.
+	 * Returns the number of disk token cache files removed.
 	 */
 	clear(keys?: string[]): number {
 		let removed = 0;
@@ -778,12 +1044,20 @@ export class TokenCacheManager {
 				if (state) {
 					state.entry = undefined;
 					state.nonCacheable = false;
+					state.lastError = undefined;
+					state.lastFailureAtNowSec = undefined;
 				}
 				try {
 					unlinkSync(cacheFilePath(this.cacheDir, key));
 					removed++;
 				} catch {
 					// Already absent.
+				}
+				removeErrorFileSync(this.cacheDir, key);
+				try {
+					tryBreakStaleLock(lockFilePath(this.cacheDir, key), this.lockStaleMs);
+				} catch {
+					// Ignore non-file/symlink lock paths during clear.
 				}
 			}
 			return removed;
@@ -792,16 +1066,32 @@ export class TokenCacheManager {
 		for (const state of this.states.values()) {
 			state.entry = undefined;
 			state.nonCacheable = false;
+			state.lastError = undefined;
+			state.lastFailureAtNowSec = undefined;
 		}
 
 		try {
 			for (const name of readdirSync(this.cacheDir)) {
-				if (!name.endsWith(".token")) continue;
-				try {
-					unlinkSync(join(this.cacheDir, name));
-					removed++;
-				} catch {
-					// ignore
+				const fullPath = join(this.cacheDir, name);
+				if (name.endsWith(".token")) {
+					try {
+						unlinkSync(fullPath);
+						removed++;
+					} catch {
+						// ignore
+					}
+				} else if (name.endsWith(".error")) {
+					try {
+						unlinkSync(fullPath);
+					} catch {
+						// ignore
+					}
+				} else if (name.endsWith(".lock")) {
+					try {
+						tryBreakStaleLock(fullPath, this.lockStaleMs);
+					} catch {
+						// ignore
+					}
 				}
 			}
 		} catch {

@@ -49,6 +49,7 @@ No configuration is required. Once loaded, any provider in `~/.pi/agent/models.j
 | `PI_TOKEN_CACHE_MARGIN_SEC` | `300` | Seconds before JWT `exp` to trigger a proactive refresh. |
 | `PI_TOKEN_CACHE_TIMEOUT_MS` | `30000` | Asynchronous timeout in milliseconds for executing a token command. |
 | `PI_TOKEN_CACHE_FALLBACK_TTL_SEC` | `300` | Cache TTL in seconds for non-JWT (opaque) tokens. Set to `0` to disable caching non-JWT tokens. |
+| `PI_TOKEN_CACHE_FAILURE_COOLDOWN_MS` | `15000` | Cross-process cooldown in milliseconds after a failed token refresh before automatic retries run again (bypassed by `/token-cache refresh`). Set to `0` to disable. |
 
 ## Security model
 
