@@ -115,14 +115,17 @@ For changes under `pkg/security/`, additionally review:
 - Put findings under `## Findings`. Put overall coverage notes, test results, residual risks, and any final patch-correctness verdict in a separate `## Review assessment` section after all findings, never inside the last finding. Keep finding-specific evidence, fixes, and validation inside that finding, using paragraphs, lists, or headings deeper than level three.
 - Sort findings by severity: `Critical`, `High`, `Medium`, `Low`, then `Nit`.
 - Use one third-level heading per finding, exactly: `### [Severity] Short title`.
-- For every finding, include:
-  - affected file(s) and line(s), when they can be inferred;
-  - concrete evidence from the in-scope change;
-  - impact;
-  - confidence: `High`, `Medium`, or `Low`;
-  - trigger or preconditions;
-  - a recommended fix when possible;
-  - specific validation to run.
+- Structure every finding consistently:
+  - start immediately after the heading with a simplified introduction (`**Overview:**`) in 1–2 plain-language sentences explaining what the issue is and why it matters before going into technical details;
+  - then include:
+    - affected file(s) and line(s), when they can be inferred;
+    - concrete evidence from the in-scope change;
+    - impact;
+    - confidence: `High`, `Medium`, or `Low`;
+    - trigger or preconditions;
+    - a recommended fix when possible;
+    - specific validation to run;
+  - always end every finding with a `**Concrete example:**` (a short, realistic scenario, input/output trace, or small code/event snippet grounded in the in-scope changes illustrating how the issue manifests or how the fix behaves).
 - Label applicable findings with one or more of: `false negative`, `false positive`, `event loss`, `privilege/security boundary`, `performance under load`.
 - Do not rate a speculative concern `Critical` or `High` without concrete evidence and a plausible execution path.
 - If a patch was omitted or truncated, explicitly state that the review may be incomplete and identify relevant unreviewed files from the exhaustive file list.

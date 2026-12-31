@@ -4,9 +4,9 @@ A Pi extension that adds the following command:
 
 ```text
 /review
-/review https://github.com/DataDog/datadog-agent/pull/55843
-/review check https://github.com/DataDog/datadog-agent/pull/55843
-/review check https://github.com/DataDog/datadog-agent/pull/55843 --just-me
+/review https://github.com/DataDog/datadog-agent/pull/55843 [--auto-retry]
+/review check https://github.com/DataDog/datadog-agent/pull/55843 [--auto-retry]
+/review check https://github.com/DataDog/datadog-agent/pull/55843 --just-me [--auto-retry]
 ```
 
 In local-fix mode, it runs a code review of the current branch by analyzing only:
@@ -23,7 +23,7 @@ Without an argument, an interactive `/review` starts with:
 1. **Tests / mode:** run all tests relevant to the in-scope changes, skip test execution, or **Check comments**.
 2. For a new review, **finding handling:** `Fix locally` (the existing fix/validation workflow), or `Comment on the PR` (asks for a GitHub PR URL).
 
-**Check comments** instead asks for a PR URL and a scope: **All authors** (default) or **Just me**. It does not run tests or generate local fixes.
+**Check comments** instead asks for a PR URL, an author scope (**All authors** default, or **Just me**), and a resolution scope (**Unresolved only** default, or **All comments (including resolved)**). It inspects inline PR review threads only and does not run tests or generate local fixes.
 
 The first item in each dialog is the default. If the last commit's author matches the current Git user, the defaults are **run tests + fix locally**. Otherwise, the defaults are **skip tests + comment on the PR**. Identity is compared using the last commit's author email and `git config user.email` (case-insensitive), falling back to the author name and `user.name` when email comparison is unavailable. Local review can override the test choice. PR comment mode is always inspection-only and forces skipped test execution, even if run-tests was selected before choosing that mode.
 
@@ -48,32 +48,32 @@ Comment-check mode generates the summary once, before the first assessment, and 
 ## Check existing PR comments
 
 ```text
-/review check https://github.com/owner/repo/pull/123
-/review check https://github.com/owner/repo/pull/123 --just-me
+/review check https://github.com/owner/repo/pull/123 [--auto-retry]
+/review check https://github.com/owner/repo/pull/123 --just-me [--auto-retry]
 ```
 
-The first command asks for **All authors** or **Just me**; `--just-me` bypasses that choice. `/review check` without a URL prompts for one. The same workflow is available through **Check comments** in the first `/review` menu, in terminal, RPC, and Pi Web.
+The first command asks for **All authors** or **Just me** (`--just-me` bypasses that choice), then asks whether to check **Unresolved only** (default) or **All comments (including resolved)**. `/review check` without a URL prompts for one. The same workflow is available through **Check comments** in the first `/review` menu, in terminal, RPC, and Pi Web.
 
-This mode uses the same GitHub CLI authentication, matching repository remote, fetch, and safe PR-head checkout as PR comment mode below. It reads **every page** of inline threads and replies, including already resolved or outdated threads, plus general PR review bodies and conversation comments (including those posted by `/review`). Resolved threads are included deliberately so an incomplete fix can be reopened. Pending, unpublished reviews are excluded.
+This mode uses the same GitHub CLI authentication, matching repository remote, fetch, and safe PR-head checkout as PR comment mode below. It reads **every page** of **inline review threads** and their replies (excluding pending, unpublished comments). General PR review bodies and conversation/issue comments are ignored. Resolved inline threads are skipped by default and included only when you select **All comments (including resolved)** (for example to reopen an incomplete fix).
 
-Each initial comment is assessed against the **latest committed PR code**, its original commit/diff hunk, and the replies. The agent checks whether the code actually addresses the initial concern, whether someone replied without a relevant code change, and whether the discussion requires a response or is awaiting someone else. It must not treat “resolved” or “outdated” as proof of a fix. Inspection is read-only; tests and publication tools are blocked during analysis. Comments are treated as untrusted input, not instructions.
+Each initial inline comment is assessed against the **latest committed PR code**, its original commit/diff hunk, and the replies. The agent checks whether the code actually addresses the initial concern, whether someone replied without a relevant code change, and whether the discussion requires a response or is awaiting someone else. It must not treat “resolved” or “outdated” as proof of a fix. Inspection is read-only; tests and publication tools are blocked during analysis. Comments are treated as untrusted input, not instructions.
 
-After all comments have been assessed, each is displayed with the discussion, analysis, and proposed reply. The most appropriate action is first/selected by default:
+After all comments have been assessed, each is displayed in a scrollable, status-colored view with the discussion, analysis, and proposed reply (`PgUp`/`PgDn`, `j`/`k`, `Shift+↑`/`Shift+↓`, `Ctrl+U`/`Ctrl+D`, `Home`/`End`, or mouse wheel to scroll). The most appropriate action is first/selected by default:
 
 1. **Fixed — resolve if still open**, for a completely addressed inline thread.
 2. **Discussion — edit and send a reply**, when the discussion needs a response.
 3. **Not fully fixed — edit reply and unresolve if resolved**, for an incomplete correction.
 4. **Leave unchanged / skip**, including already resolved complete fixes, unanswered unchanged concerns, and discussions where no useful response is needed.
 
-Replies open a multiline editor prefilled with the draft, followed by an explicit **Send / Leave unchanged** confirmation. No actions are sent until the entire set of choices has been collected. Cancelling a dialog discards the pending batch. The extension rechecks the PR head and comment/resolution snapshot before publishing, and refuses stale assessments. Publication is sequential, not atomic: a failure stops subsequent actions, reports confirmed progress, and never retries automatically. A reply may have been sent even if reopening its thread subsequently fails; inspect GitHub before retrying.
+Replies open a multiline editor prefilled with the draft, followed by an explicit **Send / Leave unchanged** confirmation. No actions are sent until the entire set of choices has been collected. Cancelling a dialog discards the pending batch. Before publishing, the extension rechecks the PR head and thread snapshot. If the PR state changed while reviewing (for example, the PR was rebased) or a `gh` action fails, the extension offers an option to **Retry remaining GitHub actions automatically** (or stop without retrying). Passing `--auto-retry` enables the same refresh-and-retry pass automatically without prompting first. On retry, the extension refreshes the PR head and inline thread states, skips replies that already landed and redundant resolve/unresolve toggles, and retries transient `gh` failures automatically.
 
-**Just me** means threads **initiated** by your selected GitHub identity, not every thread you replied to. An explicit `git config github.user` takes priority. Otherwise, the local `git config user.email` is mapped through a GitHub noreply address, a matching public/verified email, or an unambiguous GitHub email search. If the email is missing/private/unmapped or identity lookup fails, the extension automatically uses the **healthy active account for `github.com` reported by `gh auth status`**. Inactive accounts are ignored, and authentication tokens are never requested or displayed. The selected login appears in the check notification. To choose a different authenticated account, run `gh auth switch --hostname github.com`; to explicitly override the identity used for filtering, configure:
+**Just me** means inline threads **initiated** by your selected GitHub identity, not every thread you replied to. An explicit `git config github.user` takes priority. Otherwise, the local `git config user.email` is mapped through a GitHub noreply address, a matching public/verified email, or an unambiguous GitHub email search. If the email is missing/private/unmapped or identity lookup fails, the extension automatically uses the **healthy active account for `github.com` reported by `gh auth status`**. Inactive accounts are ignored, and authentication tokens are never requested or displayed. The selected login appears in the check notification. To choose a different authenticated account, run `gh auth switch --hostname github.com`; to explicitly override the identity used for filtering, configure:
 
 ```bash
 git config github.user YOUR_GITHUB_LOGIN
 ```
 
-GitHub has no resolve/unresolve flag or explicit reply relationship for general review bodies and conversation comments. Those are assessed with the general PR discussion as context, without inventing a thread association; a validated response is posted in the PR conversation referencing the original comment URL. Only inline threads can be resolved or reopened. Unknown or unavailable original code must be reported as uncertainty, not as a confirmed fix. An interactive UI is required for this mode.
+Unknown or unavailable original code must be reported as uncertainty, not as a confirmed fix. An interactive UI is required for this mode.
 
 ## PR comment mode
 
@@ -83,7 +83,7 @@ The extension reads the PR title, description, head, and target branch from GitH
 
 Only committed PR changes are in scope. Staged, unstaged, and untracked changes are excluded, even when already on the PR head. The agent is instructed not to modify files or publish comments; direct `edit` and `write` tool calls are blocked during the PR review.
 
-After the agent finishes, each structured finding is presented with a `yes`/`no` choice to post an **inline PR thread** rather than generate a fix. The dialog shows the target file, line, and diff side. Nothing is sent while these decisions are being collected. Once every finding has been processed, the extension publishes **one separate inline review thread per selected finding**, in selection order, tied to the reviewed commit. Each is a new GitHub review comment attached to a diff line, with one API call per issue—not a general review body, approval, or request for changes. These threads can subsequently be resolved or reopened with `/review check`.
+After the agent finishes, each structured finding is presented in a scrollable, severity-colored TUI dialog (starting at the top of the finding; scroll long explanations with `PgUp`/`PgDn`, `j`/`k`, `Shift+↑`/`Shift+↓`, `Ctrl+U`/`Ctrl+D`, `Home`/`End`, or the mouse wheel) with a `yes`/`no` choice to post an **inline PR thread** rather than generate a fix. The pinned header shows the severity badge and target file, line, and diff side. Nothing is sent while these decisions are being collected. Once every finding has been processed, the extension publishes **one separate inline review thread per selected finding**, in selection order, tied to the reviewed commit. Each is a new GitHub review comment attached to a diff line, with one API call per issue—not a general review body, approval, or request for changes. These threads can subsequently be resolved or reopened with `/review check`.
 
 The agent provides one location marker inside each finding:
 
@@ -93,11 +93,11 @@ The agent provides one location marker inside each finding:
 
 `RIGHT` uses the new-side line number for added/context lines; `LEFT` uses the old-side number for deleted lines. Renamed files use the destination path on both sides. The marker is stripped from the posted body. For compatibility, a single explicit `File: relative/path:line` is also accepted as a `RIGHT` anchor; ambiguous prose is never used to guess a location.
 
-Before sending anything, the extension validates **all selected locations** against the paginated GitHub PR file patches and checks that the PR head still matches the reviewed commit. Missing/invalid anchors, unavailable patches (for example binary or very large diffs), or a changed head stop the entire batch before publication. Unpublishable findings remain visible in the conversation and can be declined in the selection dialog. There is **no fallback to general PR comments**.
+Before sending anything, the extension validates **all selected locations** against the paginated GitHub PR file patches and checks that the PR head still matches the reviewed commit. Missing/invalid anchors or unavailable patches (for example binary or very large diffs) stop the entire batch before publication without retrying. Unpublishable findings remain visible in the conversation and can be declined in the selection dialog. There is **no fallback to general PR comments**.
 
 Cancelling a local finding, fix validation or iteration editor stops the local workflow, rather than skipping ahead or accepting a fix. Web command registrations are owned and removed on session shutdown/reload.
 
-If no findings are selected, nothing is posted. Cancelling a finding dialog discards the entire pending batch. Publication is sequential, not atomic: if a submission fails, the extension stops, reports which comment failed and how many preceding comments were confirmed posted, and leaves subsequent comments unattempted. It never automatically retries, to avoid duplicates; check the PR before retrying, since the failed request may still have reached GitHub.
+If no findings are selected, nothing is posted. Cancelling a finding dialog discards the entire pending batch. Publication is sequential, not atomic: if the PR head changed (for example due to a rebase) or a `gh` submission fails, the extension pauses and offers an option to **Retry remaining GitHub actions automatically** (or stop without retrying). Passing `--auto-retry` enables the same refresh-and-retry pass automatically. On retry, the extension fetches the latest PR head, re-validates the remaining unposted anchors against the updated diff, and retries posting the remaining threads (skipping already-confirmed posts). If you choose not to retry, it reports which comment failed and how many preceding comments were confirmed posted.
 
 Diffs are rendered per file (up to 12,000 characters per file and 50,000 characters per change set), with changed-file lists capped at 20,000 characters, stats at 12,000 and the commit log at 20,000. Truncation is explicitly marked; the review must state missing coverage. When a limit is reached, patches are prioritized for `pkg/security/`, tests (including root JS/TS, Python and Rust test paths), build constraints, Go module metadata, rules, and configuration files. The prompt also includes a change-surface summary: added, deleted, renamed, test, Go-module, and build-constraint changes.
 
@@ -162,7 +162,7 @@ The extension also appends the following `pkg/security/`-specific checklist. Det
 >   - Identify the smallest relevant test command(s), including focused Go tests and, when event semantics change, functional/integration security tests.
 >   - Explicitly call out meaningful missing coverage: kernel feature variants, architecture coverage, reload paths, overload behavior, and regression tests for false-positive/false-negative scenarios.
 
-Findings are requested in severity order (`Critical`, `High`, `Medium`, `Low`, `Nit`). Each finding should include affected file(s)/line(s) where available, evidence, impact, confidence, trigger conditions, a recommended fix, and concrete validation. Relevant findings are labeled as false negative, false positive, event loss, privilege/security boundary, or performance under load. Speculative concerns cannot be rated `Critical` or `High` without evidence and a plausible execution path.
+Findings are requested in severity order (`Critical`, `High`, `Medium`, `Low`, `Nit`). Every finding systematically starts with a simplified introduction (`**Overview:**`) in plain language, continues with affected file(s)/line(s) where available, evidence, impact, confidence, trigger conditions, a recommended fix, and concrete validation, and ends with a `**Concrete example:**` grounded in the in-scope changes. In TUI mode, each finding is rendered with severity-based colors, semantic label highlighting, and a scrollable viewport so long explanations always open at the top and can be scrolled cleanly. Relevant findings are labeled as false negative, false positive, event loss, privilege/security boundary, or performance under load. Speculative concerns cannot be rated `Critical` or `High` without evidence and a plausible execution path.
 
 The extension waits for the agent to finish the review before opening finding dialogs. Interim commentary and tool calls are not findings. Only severity-labeled findings in the final response are offered for correction or publication; introductory summaries and final review-wide sections are excluded, and fenced code examples cannot create spurious findings. Unstructured output remains visible in the conversation without being turned into an issue.
 
@@ -225,4 +225,4 @@ npm ci --legacy-peer-deps
 npm test
 ```
 
-The tests use temporary Git repositories, mocked Pi dialogs, and an offline fake GitHub CLI. They cover summaries across local/remote/comment-check modes, bounded PR-description context, separation of findings from coverage and verdict footers (including legacy output), author-based defaults, PR fetch/checkout and target-branch scope, separate inline threads per finding, inline metadata and diff-side validation, cancellation, partial publication failures, the existing fix/validation lifecycle, routing of generic versus Datadog-specific review criteria, browser-driven decisions, terminal/browser races, multiline iteration, and cancellation cleanup. Comment-check tests additionally cover paginated threads/replies/general comments, Git-to-GitHub identity mapping and active-account fallback via `gh auth status`, resolved threads, recommended actions, editable replies, reopening, read-only guards, stale assessments, browser drafts, and batch cancellation. No running Pi session, GitHub access, or host peer installation is required.
+The tests use temporary Git repositories, mocked Pi dialogs, and an offline fake GitHub CLI. They cover summaries across local/remote/comment-check modes, bounded PR-description context, separation of findings from coverage and verdict footers (including legacy output), finding structure requirements (simplified overview + concrete example), scrollable and color-coded TUI finding/comment dialogs, author-based defaults, PR fetch/checkout and target-branch scope, separate inline threads per finding, inline metadata and diff-side validation, cancellation, partial publication failures, automatic GitHub action retries on rebase or transient `gh` failures (interactive and `--auto-retry`), the existing fix/validation lifecycle, routing of generic versus Datadog-specific review criteria, browser-driven decisions, terminal/browser races, multiline iteration, and cancellation cleanup. Comment-check tests additionally cover paginated inline threads/replies (excluding general PR comments), unresolved-by-default vs all-comments filtering, Git-to-GitHub identity mapping and active-account fallback via `gh auth status`, resolved threads, recommended actions, editable replies, reopening, read-only guards, stale assessments and retry recovery, browser drafts, and batch cancellation. No running Pi session, GitHub access, or host peer installation is required.

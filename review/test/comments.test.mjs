@@ -4,7 +4,7 @@ import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
 const fixture = fileURLToPath(new URL("./fixtures/pi.mjs", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@earendil-works/pi-coding-agent": fixture, "@earendil-works/pi-tui": fixture } });
-const { loadCommentThreads, currentGitLogin, parseAssessment, publishCommentAction, chooseCommentActions, RESOLVE, REPLY, REOPEN_REPLY, LEAVE } = await jiti.import("../comments.ts");
+const { loadCommentThreads, currentGitLogin, parseAssessment, publishCommentAction, chooseCommentActions, checkPrompt, hasMatchingReply, RESOLVE, REPLY, REOPEN_REPLY, LEAVE } = await jiti.import("../comments.ts");
 const pr = { owner: "Example", repo: "repo", number: 42, cwd: "/tmp", head: "a".repeat(40), base: "b".repeat(40), url: "https://github.com/Example/repo/pull/42" };
 function node(id, author = "Test") {
 	return { id, body: "Concern", url: `https://github.com/comment/${id}`, createdAt: "2026-01-01", updatedAt: "2026-01-01", author: { login: author }, commit: { oid: "current" }, originalCommit: { oid: "original" } };
@@ -20,27 +20,31 @@ function runner(handler) {
 	return { run, calls };
 }
 
-test("loads all thread and reply pages plus paginated general reviews and issue comments", async () => {
+test("loads all inline review thread and reply pages only, ignoring general reviews and issue comments", async () => {
 	const { run, calls } = runner(({ args, input }) => {
 		if (args.includes("graphql")) {
-			if (input.variables.id) return { data: { node: { comments: page([node("reply", "Other")]) } } };
-			if (input.variables.cursor) return { data: { repository: { pullRequest: { reviewThreads: page([{ id: "T2", isResolved: true, comments: page([node("second")]) }]) } } } };
-			return { data: { repository: { pullRequest: { reviewThreads: page([{ id: "T1", isResolved: false, path: "file.go", comments: page([node("first")], "reply-cursor") }], "thread-cursor") } } } };
+			if (input.variables.id) return { data: { node: { comments: page([node("reply", "Other"), { ...node("pending-reply", "Other"), state: "PENDING" }]) } } };
+			if (input.variables.cursor) return { data: { repository: { pullRequest: { reviewThreads: page([{ id: "T2", isResolved: true, path: "other.go", line: 9, comments: page([node("second")]) }]) } } } };
+			return { data: { repository: { pullRequest: { reviewThreads: page([{ id: "T1", isResolved: false, path: "file.go", line: 3, comments: page([node("first")], "reply-cursor") }], "thread-cursor") } } } };
 		}
-		if (args.some((arg) => arg.includes("/reviews?") && arg.endsWith("page=1"))) {
-			return Array.from({ length: 100 }, (_, id) => ({ id, body: id === 0 ? "General review" : "", state: "COMMENTED", user: { login: "Test" }, submitted_at: "date", html_url: "https://review" }));
-		}
-		if (args.some((arg) => arg.includes("/reviews?"))) return [{ id: 101, body: "Pending", state: "PENDING" }, { id: 102, body: "Next page", state: "COMMENTED", user: { login: "Other" } }];
-		return [{ id: 1, body: "Issue comment", user: null, html_url: "https://issue", created_at: "date", updated_at: "date" }];
+		throw new Error(`Unexpected non-GraphQL endpoint: ${args.join(" ")}`);
 	});
 	const threads = await loadCommentThreads(run, pr);
-	assert.equal(threads.length, 5);
+	assert.equal(threads.length, 2);
+	assert.ok(threads.every((thread) => thread.kind === "inline"));
 	assert.equal(threads[0].comments.length, 2);
 	assert.equal(threads[0].comments[0].commit, "original");
 	assert.equal(threads[1].resolved, true);
-	assert.equal(threads[4].comments[0].author, "[deleted]");
 	assert.equal(calls.filter(({ args }) => args.includes("graphql")).length, 3);
-	assert.ok(calls.some(({ args }) => args.some((arg) => arg.includes("reviews?") && arg.endsWith("page=2"))));
+	assert.ok(calls.every(({ args }) => !args.some((arg) => arg.includes("/reviews?") || arg.includes("/comments?"))));
+});
+
+test("checkPrompt focuses on inline review threads without general comment instructions", () => {
+	const thread = { id: "T1", kind: "inline", resolved: false, path: "file.go", line: 3, comments: [node("c1")] };
+	const prompt = checkPrompt(pr, thread, [thread], 0, 1);
+	assert.match(prompt, /Inline review thread to assess/);
+	assert.ok(!prompt.includes("For general comments"));
+	assert.ok(!prompt.includes("General PR discussion context"));
 });
 
 test("GraphQL partial errors fail closed rather than silently skipping comments", async () => {
@@ -127,13 +131,34 @@ test("an explicit github.user overrides the authenticated account", async () => 
 	assert.equal(await currentGitLogin(run, pr), "Explicit");
 });
 
-test("general replies reference the original URL without attempting resolve/unresolve", async () => {
-	const { run, calls } = runner(() => ({ id: 1 }));
-	const thread = { id: "general", kind: "general", resolved: false, comments: [{ url: "https://original-review" }] };
-	await publishCommentAction(run, pr, { thread, action: "reopen-reply", body: "Edited reply" });
-	assert.equal(calls.length, 1);
-	assert.ok(calls[0].args.includes("repos/Example/repo/issues/42/comments"));
-	assert.equal(calls[0].input.body, "Reply to https://original-review\n\nEdited reply");
+test("publishCommentAction tracks partial progress and retries without duplicating replies", async () => {
+	let unresolveCalls = 0;
+	const { run, calls } = runner(({ input }) => {
+		if (input.query.includes("unresolveReviewThread") && ++unresolveCalls === 1) {
+			throw new Error("transient unresolve error");
+		}
+		return { data: { success: true } };
+	});
+	const thread = { id: "T1", kind: "inline", resolved: true, comments: [] };
+	const progress = { replySent: false, stateUpdated: false };
+	await assert.rejects(
+		publishCommentAction(run, pr, { thread, action: "reopen-reply", body: "Still not fixed" }, progress, { maxAttempts: 1 }),
+		/transient unresolve error/,
+	);
+	assert.equal(progress.replySent, true);
+	assert.equal(progress.stateUpdated, false);
+	await publishCommentAction(run, pr, { thread, action: "reopen-reply", body: "Still not fixed" }, progress, { maxAttempts: 2, delayMs: 0 });
+	assert.equal(progress.stateUpdated, true);
+	assert.equal(calls.filter(({ input }) => input.query.includes("addPullRequestReviewThreadReply")).length, 1, "Reply must not be duplicated on retry");
+	assert.equal(calls.filter(({ input }) => input.query.includes("unresolveReviewThread")).length, 2);
+});
+
+test("hasMatchingReply detects a newly landed reply without matching pre-existing comments", () => {
+	const original = { id: "T1", kind: "inline", resolved: false, comments: [{ id: "C1", body: "Same text" }] };
+	const unchanged = { ...original, comments: [{ id: "C1", body: "Same text" }] };
+	const withNewReply = { ...original, comments: [{ id: "C1", body: "Same text" }, { id: "C2", body: "  Same text  " }] };
+	assert.equal(hasMatchingReply(original, unchanged, "Same text"), false);
+	assert.equal(hasMatchingReply(original, withNewReply, "Same text"), true);
 });
 
 test("resolve/unresolve uses the thread id, and reply success precedes reopening", async () => {
@@ -212,7 +237,7 @@ test("parseAssessment handles PR summary with code fences and earlier json block
 });
 
 test("parseAssessment accepts raw JSON without a code fence, including embedded backticks and CRLF", () => {
-	const thread = { id: "T3", kind: "general", resolved: false, comments: [] };
+	const thread = { id: "T3", kind: "inline", resolved: false, comments: [] };
 	const expected = {
 		threadId: "T3",
 		status: "fixed",

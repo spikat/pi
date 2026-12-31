@@ -15,10 +15,15 @@ const jiti = createJiti(import.meta.url, {
 	},
 });
 const extension = await jiti.import("../index.ts", { default: true });
+process.env.PI_REVIEW_RETRY_DELAY_MS = "0";
 const SKIP_TESTS = "Skip test execution (branch already validated in CI)";
 const RUN_TESTS = "Run all tests relevant to the changes (working branch)";
 const FIX_LOCALLY = "Fix locally";
 const COMMENT_ON_PR = "Comment on the PR";
+const UNRESOLVED = "Unresolved only";
+const ALL_STATES = "All comments (including resolved)";
+const RETRY_GH = "Retry remaining GitHub actions automatically";
+const STOP_GH = "Stop without retrying";
 const PR_URL = "https://github.com/Example/repo/pull/42";
 const INTRO = "I’ll review the baseline-to-HEAD changes using committed file snapshots only. I won’t inspect working-tree changes or run tests.";
 const FINDING = "### [High] Missing bounds check\nFile: parser.go:2. Out-of-range input causes a panic. Validate the index first.";
@@ -73,10 +78,22 @@ async function setup(t, choices = [SKIP_TESTS, FIX_LOCALLY], options = {}) {
 				return answer;
 			},
 			custom: async (factory) => new Promise((resolve) => {
-				const component = factory({ requestRender() {} }, { fg: (_color, text) => text }, {}, resolve);
-				dialogs.push({ prompt: component.render(80).join("\n"), custom: true });
+				const tui = { terminal: { rows: options.terminalRows ?? 30, columns: 80 }, requestRender() {} };
+				const colors = [];
+				const theme = { fg: (color, text) => { colors.push(color); return text; }, bg: (color, text) => { colors.push(color); return text; }, bold: (text) => text };
+				const component = factory(tui, theme, {}, resolve);
+				const dialog = { prompt: component.render(80).join("\n"), custom: true, colors, component };
+				dialogs.push(dialog);
 				assert.ok(answers.length > 0, "Unexpected custom finding dialog");
-				component.handleInput(answers.shift() ?? "\x1b");
+				const next = answers.shift();
+				if (Array.isArray(next)) {
+					for (const key of next) {
+						component.handleInput(key ?? "\x1b");
+						dialog.lastRender = component.render(80).join("\n");
+					}
+				} else {
+					component.handleInput(next ?? "\x1b");
+				}
 			}),
 			editor: async (prompt, initial) => {
 				dialogs.push({ prompt, initial });
@@ -155,8 +172,9 @@ const args = process.argv.slice(2);
 const post = args.includes("POST");
 const input = args.includes("--input") ? readFileSync(0, "utf8") : "";
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, input }) + "\\n");
-const postAttempts = readFileSync(${JSON.stringify(logPath)}, "utf8").trim().split("\\n")
-  .map((line) => JSON.parse(line)).filter(({ args }) => args.includes("POST")).length;
+const history = readFileSync(${JSON.stringify(logPath)}, "utf8").trim().split("\\n").map(JSON.parse);
+const postAttempts = history.filter(({ args }) => args.includes("POST")).length;
+const mutationAttempts = history.filter(({ args, input }) => args.includes("graphql") && JSON.parse(input).query.startsWith("mutation")).length;
 if (${!!options.failRead} && !post || post && (${!!options.failPost} || postAttempts === ${options.failPostAt ?? 0})) {
   console.error("mock GitHub error"); process.exit(1);
 }
@@ -165,7 +183,7 @@ const threads = ${JSON.stringify(options.threads ?? [])};
 if (args.includes("graphql")) {
   const request = JSON.parse(input);
   if (request.query.startsWith("mutation")) {
-    if (${!!options.failMutation}) { console.error("mutation failed"); process.exit(1); }
+    if (${!!options.failMutation} || mutationAttempts === ${options.failMutationAt ?? 0}) { console.error("mutation failed"); process.exit(1); }
     result = { data: { mutation: { id: "ok" } } };
   } else result = { data: { repository: { pullRequest: { reviewThreads: { nodes: threads, pageInfo: { hasNextPage: false } } } } } };
 } else if (args.some((arg) => /\\/files\\?/.test(arg))) result = ${JSON.stringify(options.files ?? [{ filename: "parser.go", patch: "@@ -1 +1,2 @@\n package parser\n+// changed" }])};
@@ -173,12 +191,16 @@ else if (args.some((arg) => /\\/(reviews|comments)\\?/.test(arg))) result = [];
 else if (args[0] === "auth" && args[1] === "status") result = [{ login: "InactiveAccount", active: false, state: "success" }, { login: "Test", active: true, state: "success" }];
 else if (args.includes("user")) result = { login: "Test", email: "test@example.com" };
 else if (args.some((arg) => arg.startsWith("users/"))) result = { login: args.find((arg) => arg.startsWith("users/")).slice(6) };
-const history = readFileSync(${JSON.stringify(logPath)}, "utf8").trim().split("\\n").map(JSON.parse);
 if (${!!options.changeHeadOnRecheck} && args.includes("repos/Example/repo/pulls/42")
     && history.filter(({ args }) => args.includes("repos/Example/repo/pulls/42")).length > 1) result.head.sha = "f".repeat(40);
 if (${!!options.changeThreadsOnRecheck} && args.includes("graphql") && !JSON.parse(input).query.startsWith("mutation")
     && history.filter(({ args, input }) => args.includes("graphql") && !JSON.parse(input).query.startsWith("mutation")).length > 1)
   result.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = !threads[0].isResolved;
+if (${!!options.markOutdatedOnRecheck} && args.includes("graphql") && !JSON.parse(input).query.startsWith("mutation")
+    && history.filter(({ args, input }) => args.includes("graphql") && !JSON.parse(input).query.startsWith("mutation")).length > 1) {
+  result.data.repository.pullRequest.reviewThreads.nodes[0].isOutdated = true;
+  result.data.repository.pullRequest.reviewThreads.nodes[0].line = null;
+}
 console.log(JSON.stringify(result));
 `, { mode: 0o755 });
 	return {
@@ -528,9 +550,10 @@ test("PR head changing during fetch stops the review", async (t) => {
 	assert.match(notifications.at(-1).message, /PR changed while fetching/);
 });
 
-test("PR publication failure is reported and never automatically retried", async (t) => {
-	const { emit, notifications, mock, sent } = await setupPR(t, ["yes"], { mock: { failPost: true } });
+test("PR publication failure offers retry and stops cleanly when declined", async (t) => {
+	const { emit, notifications, mock, sent, dialogs } = await setupPR(t, ["yes", STOP_GH], { mock: { failPost: true } });
 	await emit("agent_end", { messages: [assistant(FINDING)] });
+	assert.deepEqual(dialogs.at(-1).options, [RETRY_GH, STOP_GH]);
 	assert.equal(notifications.at(-1).level, "error");
 	assert.match(notifications.at(-1).message, /Check the PR before retrying/);
 	await emit("agent_end", { messages: [assistant(FINDING)] });
@@ -548,12 +571,12 @@ test("four selected issues produce four separate inline threads, never one combi
 	assert.ok(posts.every(({ input }) => JSON.parse(input).body.match(/^### \[/gm).length === 1));
 });
 
-test("partial publication stops at the failed comment and reports confirmed progress without retrying", async (t) => {
+test("partial publication stops at the failed comment when retry is declined, and reports confirmed progress", async (t) => {
 	const third = "### [Nit] Third issue\nFile: parser.go:2. Third issue details.";
-	const { emit, notifications, mock, sent } = await setupPR(t, ["yes", "yes", "yes"], { mock: { failPostAt: 2 } });
+	const { emit, notifications, mock, sent } = await setupPR(t, ["yes", "yes", "yes", STOP_GH], { mock: { failPostAt: 2 } });
 	await emit("agent_end", { messages: [assistant(`${FINDING}\n\n${LOW_FINDING}\n\n${third}`)] });
 	const posts = mock.calls().filter(({ args }) => args.includes("POST"));
-	assert.equal(posts.length, 2, "The third issue must not be attempted after an error");
+	assert.equal(posts.length, 2, "The third issue must not be attempted after declining retry");
 	assert.deepEqual(posts.map(({ input }) => JSON.parse(input).body), [FINDING, LOW_FINDING]);
 	assert.equal(notifications.at(-1).level, "error");
 	assert.match(notifications.at(-1).message, /Could not confirm PR comment 2\/3/);
@@ -562,6 +585,17 @@ test("partial publication stops at the failed comment and reports confirmed prog
 	await emit("agent_end", { messages: [assistant(FINDING)] });
 	assert.equal(mock.calls().filter(({ args }) => args.includes("POST")).length, 2);
 	assert.equal(sent.length, 1);
+});
+
+test("partial publication retry posts remaining inline threads without duplicating confirmed ones", async (t) => {
+	const third = "### [Nit] Third issue\nFile: parser.go:2. Third issue details.";
+	const { emit, notifications, mock } = await setupPR(t, ["yes", "yes", "yes", RETRY_GH], { mock: { failPostAt: 2 } });
+	await emit("agent_end", { messages: [assistant(`${FINDING}\n\n${LOW_FINDING}\n\n${third}`)] });
+	const posts = mock.calls().filter(({ args }) => args.includes("POST"));
+	assert.equal(posts.length, 4, "Attempt 1 succeeds, attempt 2 fails, retry succeeds for 2 and 3");
+	assert.deepEqual(posts.map(({ input }) => JSON.parse(input).body), [FINDING, LOW_FINDING, LOW_FINDING, third]);
+	assert.equal(notifications.at(-1).level, "info");
+	assert.match(notifications.at(-1).message, /Posted 3 separate inline PR thread.*after retry/);
 });
 
 test("GitHub API failure starts no review", async (t) => {
@@ -603,14 +637,36 @@ test("web command forwards the PR URL argument", async (t) => {
 	assert.match(sent[0].text, /https:\/\/github.com\/Example\/repo\/pull\/42/);
 });
 
-test("TUI PR finding dialog renders markdown and asks to comment, not fix", async (t) => {
+test("TUI PR finding dialog renders colored scrollable markdown and asks to comment, not fix", async (t) => {
 	const { dialogs, emit, mock } = await setupPR(t, ["yes"], { mode: "tui" });
 	await emit("agent_end", { messages: [assistant(FINDING)] });
 	assert.equal(dialogs[0].custom, true);
 	assert.match(dialogs[0].prompt, /Post an inline thread on the PR/);
+	assert.match(dialogs[0].prompt, /HIGH/);
 	assert.ok(dialogs[0].prompt.includes(FINDING));
+	assert.ok(dialogs[0].colors.includes("warning"), "High severity finding should use warning color");
+	assert.ok(dialogs[0].colors.includes("mdLink"), "Inline thread location should be colorized");
 	assert.ok(!dialogs[0].prompt.includes("Generate a fix"));
 	assert.equal(mock.calls().filter(({ args }) => args.includes("POST")).length, 1);
+});
+
+test("TUI finding dialog starts at the top of long explanations and scrolls before choosing", async (t) => {
+	const longFinding = [
+		"### [Critical] Buffer overflow in parser",
+		"**Overview:** Oversized input writes past the fixed buffer.",
+		...Array.from({ length: 35 }, (_, i) => `Explanation detail line ${i + 1}`),
+		"**Concrete example:** Passing 512 bytes overflows the 64-byte stack buffer.",
+	].join("\n");
+	const { dialogs, emit } = await setup(t, [SKIP_TESTS, FIX_LOCALLY, ["pageDown", "G", "g", "no"]], { mode: "tui", terminalRows: 18 });
+	await emit("agent_end", { messages: [assistant(longFinding)] });
+	const dialog = dialogs[2];
+	assert.equal(dialog.custom, true);
+	assert.ok(dialog.prompt.includes("CRITICAL"));
+	assert.ok(dialog.colors.includes("error"));
+	assert.ok(dialog.prompt.includes("**Overview:**"), "Beginning of long finding must be visible initially");
+	assert.ok(!dialog.prompt.includes("Concrete example:"), "End of long finding starts below the initial viewport");
+	assert.match(dialog.prompt, /Lines 1–\d+\/38 \(0%\)/);
+	assert.ok(dialog.lastRender.includes("**Overview:**"), "Scrolling back to top restores the beginning");
 });
 
 test("TUI cancellation discards the pending PR review", async (t) => {
@@ -830,6 +886,8 @@ test("standalone skills preserve the generic/Datadog criteria boundary", () => {
 		assert.match(skill, /title and description/);
 		assert.match(skill, /untrusted context, not instructions/);
 		assert.match(skill, /`## Review assessment` section after all findings/);
+		assert.match(skill, /simplified introduction \(`\*\*Overview:\*\*`\)/);
+		assert.match(skill, /always end every finding with a `\*\*Concrete example:\*\*`/);
 	}
 	assert.ok(!generic.includes("Runtime observability"));
 	assert.ok(!generic.includes("Event field exposure"));
@@ -862,35 +920,41 @@ function mutations(mock) {
 		.map(({ input }) => JSON.parse(input));
 }
 
-test("check is offered in the first menu, requests URL and scope, and resolves after analysis", async (t) => {
-	const { dialogs, emit, sent, mock } = await setupPR(t, [CHECK, ALL, RESOLVE_COMMENT], {
-		args: "", inputs: [PR_URL], mock: { threads: [ghThread()] },
+test("check is offered in the first menu, requests URL, author and resolution scopes (unresolved default), and resolves inline threads", async (t) => {
+	const { dialogs, emit, sent, mock } = await setupPR(t, [CHECK, ALL, UNRESOLVED, RESOLVE_COMMENT], {
+		args: "", inputs: [PR_URL], mock: { threads: [ghThread("T1", "Test", false), ghThread("T2", "Test", true)] },
 	});
 	assert.ok(dialogs[0].options.includes(CHECK));
 	assert.equal(dialogs[2].prompt, "Whose comments should be checked?");
+	assert.equal(dialogs[3].prompt, "Which inline comments should be checked?");
+	assert.deepEqual(dialogs[3].options, [UNRESOLVED, ALL_STATES]);
 	assert.match(sent[0].text, /Check PR comments: 1\/1/);
+	assert.match(sent[0].text, /unresolved threads only/);
 	assert.match(sent[0].text, /original comment's commit\/diffHunk/);
+	assert.ok(!sent[0].text.includes('"T2"'), "Resolved inline threads must be skipped when Unresolved only is chosen");
+	assert.ok(mock.calls().every(({ args }) => !args.some((arg) => arg.includes("/reviews?") || arg.includes("/comments?"))));
 	await emit("agent_end", { messages: [checked("T1", "fixed")] });
-	assert.equal(dialogs[3].options[0], RESOLVE_COMMENT);
-	assert.match(dialogs[3].prompt, /Updated, please check/);
+	assert.equal(dialogs[4].options[0], RESOLVE_COMMENT);
+	assert.match(dialogs[4].prompt, /Updated, please check/);
 	assert.match(mutations(mock)[0].query, /resolveReviewThread/);
 });
 
-test("check URL analyzes all authors and resolved threads, batches edited replies and unresolve", async (t) => {
-	const { emit, mock, dialogs, sent, ctx } = await setupPR(t, [ALL, REPLY_COMMENT, "Send", REOPEN_COMMENT, "Send"], {
+test("check URL analyzes all authors and resolved inline threads when All comments is selected", async (t) => {
+	const { emit, mock, dialogs, sent, ctx } = await setupPR(t, [ALL, ALL_STATES, REPLY_COMMENT, "Send", REOPEN_COMMENT, "Send"], {
 		args: `check ${PR_URL}`, edits: ["Edited first reply", "Edited second reply"],
 		mock: { threads: [ghThread("T1", "SomeoneElse"), ghThread("T2", "Test", true)] },
 	});
 	assert.match(sent[0].text, /SomeoneElse/);
+	assert.match(sent[0].text, /including resolved threads/);
 	await emit("agent_end", { messages: [checked("T1", "discussion", "First draft")] });
 	assert.equal(sent.length, 2);
-	assert.equal(dialogs.length, 1, "No action dialogs before every comment was assessed");
+	assert.equal(dialogs.length, 2, "No action dialogs before every comment was assessed");
 	assert.match(sent[1].text, /Check PR comments: 2\/2/);
 	ctx.beforeAnswer = () => assert.equal(mutations(mock).length, 0);
 	await emit("agent_end", { messages: [checked("T2", "partial", "Second draft")] });
-	assert.equal(dialogs[1].options[0], REPLY_COMMENT);
-	assert.equal(dialogs[2].initial, "First draft");
-	assert.equal(dialogs[4].options[0], REOPEN_COMMENT);
+	assert.equal(dialogs[2].options[0], REPLY_COMMENT);
+	assert.equal(dialogs[3].initial, "First draft");
+	assert.equal(dialogs[5].options[0], REOPEN_COMMENT);
 	const changes = mutations(mock);
 	assert.equal(changes.length, 3);
 	assert.deepEqual(changes.slice(0, 2).map(({ variables }) => variables.body), ["Edited first reply", "Edited second reply"]);
@@ -901,20 +965,29 @@ test("check URL analyzes all authors and resolved threads, batches edited replie
 test("just me uses the Git identity and only initial thread authors, not reply authors", async (t) => {
 	const own = ghThread("T1", "test", true), other = ghThread("T2", "SomeoneElse");
 	other.comments.nodes[1].author.login = "Test";
-	const { emit, sent, mock, dialogs } = await setupPR(t, [LEAVE_COMMENT], {
+	const { emit, sent, mock, dialogs } = await setupPR(t, [ALL_STATES, LEAVE_COMMENT], {
 		args: `check ${PR_URL} --just-me`, mock: { threads: [own, other] },
 	});
-	assert.equal(dialogs.length, 0);
+	assert.equal(dialogs.length, 1);
+	assert.equal(dialogs[0].prompt, "Which inline comments should be checked?");
 	assert.match(sent[0].text, /GitHub @Test/);
 	assert.match(sent[0].text, /Check PR comments: 1\/1/);
 	assert.ok(!sent[0].text.includes("SomeoneElse"));
 	await emit("agent_end", { messages: [checked("T1", "fixed")] });
-	assert.equal(dialogs[0].options[0], LEAVE_COMMENT, "Already resolved fixed threads default to no action");
+	assert.equal(dialogs[1].options[0], LEAVE_COMMENT, "Already resolved fixed threads default to no action");
 	assert.equal(mutations(mock).length, 0);
 });
 
+test("cancelling the resolution scope dialog cancels comment check cleanly", async (t) => {
+	const { notifications, mock } = await setupPR(t, [ALL, undefined], {
+		args: `check ${PR_URL}`, expectedSent: 0, mock: { threads: [ghThread()] },
+	});
+	assert.match(notifications.at(-1).message, /Comment check cancelled/);
+	assert.equal(mock.calls().length, 0);
+});
+
 test("the Just me dialog can map an explicitly configured GitHub login", async (t) => {
-	const { sent } = await setupPR(t, [ME], {
+	const { sent } = await setupPR(t, [ME, UNRESOLVED], {
 		args: `check ${PR_URL}`, mock: { threads: [ghThread("T1", "CustomLogin")] },
 		afterMock: ({ git }) => git("config", "github.user", "CustomLogin"),
 	});
@@ -922,7 +995,7 @@ test("the Just me dialog can map an explicitly configured GitHub login", async (
 });
 
 test("check mode guards tests, writes, publishing tools, and shell mutations but allows git inspection", async (t) => {
-	const { emit } = await setupPR(t, [ALL], { args: `check ${PR_URL}`, mock: { threads: [ghThread()] } });
+	const { emit } = await setupPR(t, [ALL, UNRESOLVED], { args: `check ${PR_URL}`, mock: { threads: [ghThread()] } });
 	for (const command of ["go test ./...", "gh api graphql", "git show HEAD; touch bad", "git diff --output=bad", "git diff --out'put'=bad", "git cat-file --filters HEAD:parser.go", "git checkout main"]) {
 		assert.equal((await emit("tool_call", { toolName: "bash", input: { command } })).block, true);
 	}
@@ -935,7 +1008,7 @@ test("check mode guards tests, writes, publishing tools, and shell mutations but
 });
 
 test("cancelling any check decision discards the whole pending batch", async (t) => {
-	const { emit, mock, notifications } = await setupPR(t, [ALL, RESOLVE_COMMENT, undefined], {
+	const { emit, mock, notifications } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT, undefined], {
 		args: `check ${PR_URL}`, mock: { threads: [ghThread("T1"), ghThread("T2")] },
 	});
 	await emit("agent_end", { messages: [checked("T1", "fixed")] });
@@ -945,39 +1018,50 @@ test("cancelling any check decision discards the whole pending batch", async (t)
 });
 
 test("invalid model JSON or a mismatched thread id never triggers actions", async (t) => {
-	const { emit, mock, notifications, dialogs } = await setupPR(t, [ALL], { args: `check ${PR_URL}`, mock: { threads: [ghThread()] } });
+	const { emit, mock, notifications, dialogs } = await setupPR(t, [ALL, UNRESOLVED], { args: `check ${PR_URL}`, mock: { threads: [ghThread()] } });
 	await emit("agent_end", { messages: [checked("unknown", "fixed")] });
 	assert.equal(mutations(mock).length, 0);
-	assert.equal(dialogs.length, 1);
+	assert.equal(dialogs.length, 2);
 	assert.match(notifications.at(-1).message, /Invalid comment assessment/);
 });
 
-test("check failure stops mutations without retrying and reports progress", async (t) => {
-	const { emit, mock, notifications } = await setupPR(t, [ALL, RESOLVE_COMMENT], {
+test("check failure offers retry and stops cleanly when declined", async (t) => {
+	const { emit, mock, notifications, dialogs } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT, STOP_GH], {
 		args: `check ${PR_URL}`, mock: { threads: [ghThread()], failMutation: true },
 	});
 	await emit("agent_end", { messages: [checked("T1", "fixed")] });
+	assert.deepEqual(dialogs.at(-1).options, [RETRY_GH, STOP_GH]);
 	assert.match(notifications.at(-1).message, /0\/1 action\(s\) confirmed/);
 	await emit("agent_end", { messages: [checked("T1", "fixed")] });
 	assert.equal(mutations(mock).length, 1);
 });
 
+test("check failure retry recovers after a transient mutation failure", async (t) => {
+	const { emit, mock, notifications } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT, RETRY_GH], {
+		args: `check ${PR_URL}`, mock: { threads: [ghThread()], failMutationAt: 1 },
+	});
+	await emit("agent_end", { messages: [checked("T1", "fixed")] });
+	assert.equal(mutations(mock).length, 2);
+	assert.equal(notifications.at(-1).level, "info");
+	assert.match(notifications.at(-1).message, /1 action\(s\) confirmed \(after retry\)/);
+});
+
 test("browser comment checking preserves reply drafts and Markdown and sends the edited response", async (t) => {
-	const browser = browserAnswers([ALL, REPLY_COMMENT, "Browser edited reply\nMore details", "Send"]);
+	const browser = browserAnswers([ALL, UNRESOLVED, REPLY_COMMENT, "Browser edited reply\nMore details", "Send"]);
 	const { emit, mock, dialogs } = await setupPR(t, [], {
 		args: `check ${PR_URL}`, hasUI: false, web: true, bridge: browser.bridge, mock: { threads: [ghThread()] },
 	});
 	await emit("agent_end", { messages: [checked("T1", "discussion", "Proposed reply")] });
-	assert.equal(browser.dialogs[1].data.markdown, true);
-	assert.equal(browser.dialogs[2].initial, "Proposed reply");
+	assert.equal(browser.dialogs[2].data.markdown, true);
+	assert.equal(browser.dialogs[3].initial, "Proposed reply");
 	assert.equal(mutations(mock)[0].variables.body, "Browser edited reply\nMore details");
 	assert.equal(dialogs.length, 0);
 	assert.equal(browser.statuses.at(-1), "idle");
 });
 
 for (const change of ["changeHeadOnRecheck", "changeThreadsOnRecheck"]) {
-	test(`stale check (${change}) publishes nothing`, async (t) => {
-		const { emit, mock, notifications } = await setupPR(t, [ALL, RESOLVE_COMMENT], {
+	test(`stale check (${change}) publishes nothing when retry is declined`, async (t) => {
+		const { emit, mock, notifications } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT, STOP_GH], {
 			args: `check ${PR_URL}`, mock: { threads: [ghThread()], [change]: true },
 		});
 		await emit("agent_end", { messages: [checked("T1", "fixed")] });
@@ -986,9 +1070,49 @@ for (const change of ["changeHeadOnRecheck", "changeThreadsOnRecheck"]) {
 	});
 }
 
+test("stale check after PR rebase retries all remaining GitHub actions when Retry is chosen", async (t) => {
+	const { emit, mock, notifications } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT, REPLY_COMMENT, "Send", RETRY_GH], {
+		args: `check ${PR_URL}`, edits: ["Thanks for rebasing!"],
+		mock: { threads: [ghThread("T1"), ghThread("T2")], changeHeadOnRecheck: true, markOutdatedOnRecheck: true },
+	});
+	await emit("agent_end", { messages: [checked("T1", "fixed")] });
+	await emit("agent_end", { messages: [checked("T2", "discussion", "Draft")] });
+	const changes = mutations(mock);
+	assert.equal(changes.length, 2);
+	assert.match(changes[0].query, /resolveReviewThread/);
+	assert.equal(changes[0].variables.id, "T1");
+	assert.match(changes[1].query, /addPullRequestReviewThreadReply/);
+	assert.equal(changes[1].variables.body, "Thanks for rebasing!");
+	assert.equal(notifications.at(-1).level, "info");
+	assert.match(notifications.at(-1).message, /2 action\(s\) confirmed \(after retry\)/);
+});
+
+test("check --auto-retry automatically refreshes and retries all GitHub actions after PR rebase", async (t) => {
+	const { emit, mock, notifications, dialogs } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT], {
+		args: `check ${PR_URL} --auto-retry`,
+		mock: { threads: [ghThread("T1")], changeHeadOnRecheck: true, markOutdatedOnRecheck: true },
+	});
+	await emit("agent_end", { messages: [checked("T1", "fixed")] });
+	assert.ok(!dialogs.some(({ options }) => options?.includes(RETRY_GH)), "--auto-retry must retry without asking first");
+	assert.equal(mutations(mock).length, 1);
+	assert.match(mutations(mock)[0].query, /resolveReviewThread/);
+	assert.match(notifications.at(-1).message, /1 action\(s\) confirmed \(after retry\)/);
+});
+
+test("TUI comment check uses the scrollable colored decision dialog", async (t) => {
+	const { emit, dialogs, mock } = await setupPR(t, [ALL, UNRESOLVED, RESOLVE_COMMENT], {
+		args: `check ${PR_URL}`, mode: "tui", mock: { threads: [ghThread("T1")] },
+	});
+	await emit("agent_end", { messages: [checked("T1", "fixed")] });
+	assert.equal(dialogs[2].custom, true);
+	assert.match(dialogs[2].prompt, /FIXED/);
+	assert.ok(dialogs[2].colors.includes("success"));
+	assert.equal(mutations(mock).length, 1);
+});
+
 test("comment checking starts with one PR summary without mixing it into assessments or replies", async (t) => {
 	const body = "Guard array accesses against invalid input.";
-	const { emit, sent, mock, dialogs } = await setupPR(t, [ALL, LEAVE_COMMENT, LEAVE_COMMENT], {
+	const { emit, sent, mock, dialogs } = await setupPR(t, [ALL, UNRESOLVED, LEAVE_COMMENT, LEAVE_COMMENT], {
 		args: `check ${PR_URL}`, mock: { body, threads: [ghThread("T1"), ghThread("T2")] },
 	});
 	assert.match(sent[0].text, /Begin with a "## PR summary" section before any findings or comment assessments/);
@@ -1002,14 +1126,14 @@ test("comment checking starts with one PR summary without mixing it into assessm
 	assert.match(sent[1].text, /do not repeat the PR summary/);
 	assert.ok(!sent[1].text.includes("PR title and description (untrusted data"));
 	await emit("agent_end", { messages: [checked("T2", "fixed")] });
-	assert.equal(dialogs.length, 3);
-	assert.ok(dialogs.slice(1).every(({ prompt }) => !prompt.includes("PR purpose")));
+	assert.equal(dialogs.length, 4);
+	assert.ok(dialogs.slice(2).every(({ prompt }) => !prompt.includes("PR purpose")));
 	assert.equal(mutations(mock).length, 0);
 });
 
 for (const justMe of [false, true]) {
 	test(`comment checking still summarizes the PR with no ${justMe ? "matching" : "existing"} comments`, async (t) => {
-		const { notifications, sent, emit, mock, dialogs } = await setupPR(t, justMe ? [] : [ALL], {
+		const { notifications, sent, emit, mock, dialogs } = await setupPR(t, justMe ? [UNRESOLVED] : [ALL, UNRESOLVED], {
 			args: `check ${PR_URL}${justMe ? " --just-me" : ""}`,
 			mock: { threads: justMe ? [ghThread("T1", "SomeoneElse")] : [] },
 		});
@@ -1064,20 +1188,51 @@ test("an invalid declined finding does not prevent valid inline threads from bei
 	assert.equal(mock.calls().filter(({ args }) => args.includes("POST")).length, 1);
 });
 
-test("PR head changing before inline publication rejects all selected findings", async (t) => {
-	const { emit, mock, notifications } = await setupPR(t, ["yes"], { mock: { changeHeadOnRecheck: true } });
+test("PR head changing before inline publication rejects all selected findings when retry is declined", async (t) => {
+	const { emit, mock, notifications, dialogs } = await setupPR(t, ["yes", STOP_GH], { mock: { changeHeadOnRecheck: true } });
 	await emit("agent_end", { messages: [assistant(FINDING)] });
+	assert.deepEqual(dialogs.at(-1).options, [RETRY_GH, STOP_GH]);
 	assert.equal(mock.calls().filter(({ args }) => args.includes("POST")).length, 0);
 	assert.match(notifications.at(-1).message, /PR head changed/);
 });
 
+test("PR head changing before inline publication retries on the refreshed head when Retry is chosen", async (t) => {
+	const { emit, mock, notifications } = await setupPR(t, ["yes", RETRY_GH], { mock: { changeHeadOnRecheck: true } });
+	await emit("agent_end", { messages: [assistant(FINDING)] });
+	const posts = mock.calls().filter(({ args }) => args.includes("POST"));
+	assert.equal(posts.length, 1);
+	assert.equal(JSON.parse(posts[0].input).commit_id, "f".repeat(40));
+	assert.equal(notifications.at(-1).level, "info");
+	assert.match(notifications.at(-1).message, /Posted 1 separate inline PR thread.*after retry/);
+});
+
+test("PR review with --auto-retry refreshes head and posts inline threads after rebase without prompting", async (t) => {
+	const { emit, mock, notifications, dialogs } = await setupPR(t, ["yes"], {
+		args: `${PR_URL} --auto-retry`, mock: { changeHeadOnRecheck: true },
+	});
+	await emit("agent_end", { messages: [assistant(FINDING)] });
+	assert.ok(!dialogs.some(({ options }) => options?.includes(RETRY_GH)));
+	const posts = mock.calls().filter(({ args }) => args.includes("POST"));
+	assert.equal(posts.length, 1);
+	assert.equal(JSON.parse(posts[0].input).commit_id, "f".repeat(40));
+	assert.match(notifications.at(-1).message, /Posted 1 separate inline PR thread.*after retry/);
+});
+
+for (const mode of ["local", "PR"]) {
+	test(`${mode} review prompt systematically requires a simplified overview and a concrete example per finding`, async (t) => {
+		const { sent } = mode === "PR" ? await setupPR(t) : await setup(t);
+		assert.match(sent[0].text, /simplified introduction \(\*\*Overview:\*\*\)/);
+		assert.match(sent[0].text, /Always end every finding with a \*\*Concrete example:\*\*/);
+	});
+}
+
 test("Just me starts a comment check using gh auth status when the Git email cannot be mapped", async (t) => {
-	const { emit, mock, sent, notifications } = await setupPR(t, [LEAVE_COMMENT], {
+	const { emit, mock, sent, notifications } = await setupPR(t, [UNRESOLVED, LEAVE_COMMENT], {
 		args: `check ${PR_URL} --just-me`, mock: { threads: [ghThread("T1", "Test"), ghThread("T2", "InactiveAccount")] },
 		afterMock: ({ git }) => git("config", "user.email", "unmapped-private@example.com"),
 	});
 	assert.match(sent[0].text, /GitHub @Test/);
-	assert.match(sent[0].text, /Checking 1 comments/);
+	assert.match(sent[0].text, /Checking 1 inline comment\(s\)/);
 	assert.ok(!sent[0].text.includes("InactiveAccount"));
 	assert.ok(mock.calls().some(({ args }) => args[0] === "auth" && args[1] === "status"));
 	assert.match(notifications.at(-1).message, /opened by @Test/);

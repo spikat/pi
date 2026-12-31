@@ -1,12 +1,31 @@
 import { execFile } from "node:child_process";
-import { getMarkdownTheme, isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, SelectList, Spacer, Text } from "@earendil-works/pi-tui";
+import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewUI } from "./web-ui.js";
 import { isSnapshotInspection } from "./inspection.js";
 import { isTestPath, parseFindings } from "./findings.js";
 import { PR_SUMMARY_REQUIREMENT, renderPullRequestDescription, type PullRequestSummaryContext } from "./summary.js";
-import { parseInlineFinding, postInlineFinding, validateInlineFindings } from "./inline.js";
-import { ALL_COMMENTS, CHECK_COMMENTS, JUST_ME, checkPrompt, chooseCommentActions, currentGitLogin, loadCommentThreads, parseAssessment, publishCommentAction, type Assessment, type CommentThread } from "./comments.js";
+import { InlineAnchorError, fetchPullRequestHead, parseInlineFinding, postInlineFinding, validateInlineFindings } from "./inline.js";
+import {
+	ALL_COMMENTS,
+	ALL_INLINE_COMMENTS,
+	CHECK_COMMENTS,
+	JUST_ME,
+	RETRY_GH_ACTIONS,
+	STOP_GH_ACTIONS,
+	UNRESOLVED_COMMENTS,
+	checkPrompt,
+	chooseCommentActions,
+	currentGitLogin,
+	hasMatchingReply,
+	loadCommentThreads,
+	parseAssessment,
+	publishCommentAction,
+	type Assessment,
+	type CommentActionProgress,
+	type CommentThread,
+} from "./comments.js";
+import { extractFindingTitle, findingAccentStyle, showScrollableDecisionDialog } from "./finding-dialog.js";
+import { DEFAULT_GH_RETRY_ATTEMPTS, runWithRetry } from "./retry.js";
 
 const MAX_SECTION_CHARS = 50000;
 const MAX_FILE_DIFF_CHARS = 12000;
@@ -386,68 +405,39 @@ async function preparePullRequest(pr: PullRequest, cwd: string, remoteUrls: stri
 	};
 }
 
-function chooseFindingAction(ctx: ExtensionContext, ui: ReviewUI, finding: string, index: number, total: number, action: ReviewAction = "fix"): Promise<string | null | undefined> {
+function chooseFindingAction(
+	ctx: ExtensionContext,
+	ui: ReviewUI,
+	finding: string,
+	index: number,
+	total: number,
+	action: ReviewAction = "fix",
+	metadata?: { text: string; color: string },
+): Promise<string | null | undefined> {
 	const question = action === "comment" ? "Post an inline thread on the PR for this issue?" : "Generate a fix for this issue?";
-	const prompt = `Finding ${index + 1}/${total}\n\n${finding}\n\n${question}`;
-	const terminal = (signal: AbortSignal) => ctx.ui.custom<string | null>((tui, theme, _keybindings, done) => {
-		let finished = false;
-		const finish = (value: string | null) => {
-			if (finished) return;
-			finished = true;
-			signal.removeEventListener("abort", cancel);
-			done(value);
-		};
-		const cancel = () => finish(null);
-		signal.addEventListener("abort", cancel, { once: true });
-		if (signal.aborted) cancel();
-		const container = new Container();
-		const choices = new SelectList(
-			[
-				{ value: "yes", label: "yes" },
-				{ value: "no", label: "no" },
-			],
-			2,
-			{
-				selectedPrefix: (text) => theme.fg("accent", text),
-				selectedText: (text) => theme.fg("accent", text),
-				description: (text) => theme.fg("muted", text),
-				scrollInfo: (text) => theme.fg("dim", text),
-				noMatch: (text) => theme.fg("warning", text),
-			},
-		);
-		choices.onSelect = (choice) => finish(choice.value);
-		choices.onCancel = cancel;
-
-		container.addChild(new Text(theme.fg("accent", `Finding ${index + 1}/${total}`), 0, 0));
-		container.addChild(new Spacer(1));
-		container.addChild(new Markdown(finding, 0, 0, getMarkdownTheme()));
-		container.addChild(new Spacer(1));
-		container.addChild(new Text(theme.fg("text", question), 0, 0));
-		container.addChild(new Spacer(1));
-		container.addChild(choices);
-
-		return {
-			render: (width) => container.render(width),
-			invalidate: () => container.invalidate(),
-			handleInput: (data) => {
-				choices.handleInput(data);
-				tui.requestRender();
-			},
-			handleMouse: (event: unknown) => (choices as unknown as { handleMouse?: (event: unknown) => { handled?: boolean; capture?: boolean; focus?: boolean; render?: boolean } | undefined }).handleMouse?.(event),
-			dispose: () => signal.removeEventListener("abort", cancel),
-		};
-	});
+	const title = `Finding ${index + 1}/${total}`;
+	const detail = metadata ? `${finding}\n\n${metadata.text}` : finding;
+	const prompt = `${title}\n\n${detail}\n\n${question}`;
+	const terminal = (signal: AbortSignal) => showScrollableDecisionDialog(ctx, {
+		title,
+		subtitle: extractFindingTitle(finding),
+		metadata,
+		body: finding,
+		question,
+		options: ["yes", "no"],
+		style: findingAccentStyle(finding, index),
+	}, signal);
 	return ui.decide(ctx, {
-		kind: "select", title: `Finding ${index + 1}/${total}`,
-		detail: `${finding}\n\n${question}`, options: ["yes", "no"], data: { markdown: true },
+		kind: "select", title,
+		detail: `${detail}\n\n${question}`, options: ["yes", "no"], data: { markdown: true },
 	}, (signal) => ctx.mode === "tui" ? terminal(signal) : ctx.ui.select(prompt, ["yes", "no"], { signal }));
 }
 
 type ReviewState =
 	| { mode: "idle" }
-	| { mode: "awaiting-check"; pullRequest: PreparedPullRequest; threads: CommentThread[]; context: CommentThread[]; assessments: Assessment[]; index: number; identity: string; interrupted?: boolean }
+	| { mode: "awaiting-check"; pullRequest: PreparedPullRequest; threads: CommentThread[]; context: CommentThread[]; assessments: Assessment[]; index: number; identity: string; autoRetry?: boolean; interrupted?: boolean }
 	| { mode: "check-interaction" }
-	| { mode: "awaiting-review"; testExecution: TestExecution; pullRequest?: PreparedPullRequest; interrupted?: boolean }
+	| { mode: "awaiting-review"; testExecution: TestExecution; pullRequest?: PreparedPullRequest; autoRetry?: boolean; interrupted?: boolean }
 	| { mode: "review-interaction"; findings: string[]; index: number }
 	| { mode: "awaiting-fix-validation"; findings: string[]; index: number };
 
@@ -462,7 +452,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", () => { reviewUI.dispose(); current = undefined; state = { mode: "idle" }; web.dispose(); });
 
-	async function processPullRequestFindings(ctx: ExtensionContext, findings: string[], pr: PreparedPullRequest): Promise<void> {
+	async function processPullRequestFindings(ctx: ExtensionContext, findings: string[], pr: PreparedPullRequest, autoRetry = false): Promise<void> {
 		const ui = reviewUI;
 		if (!ui.available(ctx)) {
 			state = { mode: "idle" };
@@ -472,13 +462,18 @@ export default function (pi: ExtensionAPI) {
 		const selected: string[] = [];
 		for (let index = 0; index < findings.length; index++) {
 			let display = findings[index]!;
+			let metadata: { text: string; color: string } | undefined;
 			try {
 				const inline = parseInlineFinding(display);
-				display = `${inline.body}\n\nInline thread: ${inline.path}:${inline.line} (${inline.side})`;
+				display = inline.body;
+				metadata = { text: `Inline thread: ${inline.path}:${inline.line} (${inline.side})`, color: "mdLink" };
 			} catch (error) {
-				display += `\n\nCannot publish inline: ${error instanceof Error ? error.message : String(error)}. Select no to skip; selecting yes will prevent publication of the entire batch.`;
+				metadata = {
+					text: `Cannot publish inline: ${error instanceof Error ? error.message : String(error)}. Select no to skip; selecting yes will prevent publication of the entire batch.`,
+					color: "error",
+				};
 			}
-			const choice = await chooseFindingAction(ctx, ui, display, index, findings.length, "comment");
+			const choice = await chooseFindingAction(ctx, ui, display, index, findings.length, "comment", metadata);
 			if (ui.isDisposed) return;
 			if (!choice) {
 				state = { mode: "idle" };
@@ -487,30 +482,87 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (choice === "yes") selected.push(findings[index]!);
 		}
+		if (selected.length === 0) {
+			state = { mode: "idle" };
+			ctx.ui.notify("No PR comments selected; nothing sent", "info");
+			return;
+		}
+		let inlineFindings;
+		try {
+			inlineFindings = selected.map(parseInlineFinding);
+		} catch (error) {
+			if (!ui.isDisposed) {
+				state = { mode: "idle" };
+				const detail = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Could not prepare inline PR threads: ${detail}. No PR comments sent; nothing was published.`, "error");
+			}
+			return;
+		}
+		let activePr = pr;
 		let posted = 0;
 		let submitting = false;
+		let refreshing = false;
+		let retried = false;
+		let autoRetried = false;
 		try {
-			if (selected.length > 0) {
-				const inlineFindings = selected.map(parseInlineFinding);
-				await validateInlineFindings(runCommand, pr, inlineFindings);
-				// Collect and validate every decision first, then create one thread per issue.
-				for (const finding of inlineFindings) {
+			while (posted < inlineFindings.length) {
+				try {
+					const retryOpts = refreshing
+						? {
+							maxAttempts: DEFAULT_GH_RETRY_ATTEMPTS,
+							shouldRetry: (error: unknown) => !(error instanceof InlineAnchorError),
+							shouldAbort: () => ui.isDisposed,
+						}
+						: { maxAttempts: 1 };
+					if (refreshing) {
+						const latestHead = await runWithRetry(() => fetchPullRequestHead(runCommand, activePr), retryOpts);
+						activePr = { ...activePr, head: latestHead };
+					}
+					await runWithRetry(() => validateInlineFindings(runCommand, activePr, inlineFindings.slice(posted)), retryOpts);
+					// Collect and validate every decision first, then create one thread per issue.
+					while (posted < inlineFindings.length) {
+						if (ui.isDisposed) return;
+						submitting = true;
+						const finding = inlineFindings[posted]!;
+						await runWithRetry(() => postInlineFinding(runCommand, activePr, finding), retryOpts);
+						posted++;
+					}
+				} catch (error) {
 					if (ui.isDisposed) return;
-					submitting = true;
-					await postInlineFinding(runCommand, pr, finding);
-					posted++;
+					const detail = error instanceof Error ? error.message : String(error);
+					const failureMessage = submitting
+						? `Could not confirm PR comment ${posted + 1}/${selected.length}: ${detail}. ${posted} comment(s) confirmed posted as inline threads; subsequent comments were not attempted. Check the PR before retrying.`
+						: `Could not prepare inline PR threads: ${detail}. No PR comments sent; nothing was published.`;
+					if (error instanceof InlineAnchorError) {
+						ctx.ui.notify(failureMessage, "error");
+						return;
+					}
+					const remaining = inlineFindings.length - posted;
+					let shouldRetry = false;
+					if (autoRetry && !autoRetried) {
+						autoRetried = true;
+						shouldRetry = true;
+						ctx.ui.notify(`GitHub inline comment action failed (${detail}); retrying remaining ${remaining} action(s) automatically…`, "warning");
+					} else if (ui.available(ctx)) {
+						const retryChoice = await ui.select(
+							ctx,
+							`${failureMessage}\n\nRefresh PR state and retry remaining ${remaining} GitHub action(s) automatically?`,
+							[RETRY_GH_ACTIONS, STOP_GH_ACTIONS],
+						);
+						if (ui.isDisposed) return;
+						shouldRetry = retryChoice === RETRY_GH_ACTIONS;
+					}
+					if (!shouldRetry) {
+						ctx.ui.notify(failureMessage, "error");
+						return;
+					}
+					refreshing = true;
+					retried = true;
 				}
-				if (ui.isDisposed) return;
-				ctx.ui.notify(`Posted ${posted} separate inline PR thread(s) on ${pr.url}`, "info");
-			} else {
-				ctx.ui.notify("No PR comments selected; nothing sent", "info");
 			}
-		} catch (error) {
-			if (ui.isDisposed) return;
-			const detail = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(submitting
-				? `Could not confirm PR comment ${posted + 1}/${selected.length}: ${detail}. ${posted} comment(s) confirmed posted as inline threads; subsequent comments were not attempted. Check the PR before retrying.`
-				: `Could not prepare inline PR threads: ${detail}. No PR comments sent; nothing was published.`, "error");
+			if (!ui.isDisposed) {
+				ctx.ui.notify(`Posted ${posted} separate inline PR thread(s) on ${activePr.url}${retried ? " (after retry)" : ""}`, "info");
+			}
 		} finally {
 			if (!ui.isDisposed) state = { mode: "idle" };
 		}
@@ -656,6 +708,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (state.mode === "awaiting-review") {
 				const pullRequest = state.pullRequest;
+				const autoRetry = state.autoRetry ?? false;
 				const findings = parseFindings(text);
 				if (findings.length === 0) {
 					state = { mode: "idle" };
@@ -664,7 +717,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				state = { mode: "review-interaction", findings, index: 0 };
-				if (pullRequest) await processPullRequestFindings(ctx, findings, pullRequest);
+				if (pullRequest) await processPullRequestFindings(ctx, findings, pullRequest, autoRetry);
 				else await processNextFinding(ctx, findings, 0);
 				return;
 			}
@@ -677,7 +730,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	async function generateCommentCheck(ctx: ExtensionContext, ui: ReviewUI, cwd: string, pr?: PullRequest, justMe = false): Promise<void> {
+	async function generateCommentCheck(ctx: ExtensionContext, ui: ReviewUI, cwd: string, pr?: PullRequest, justMe = false, autoRetry = false): Promise<void> {
 		if (!ui.available(ctx)) {
 			ctx.ui.notify("Checking comments requires an interactive UI to validate replies and resolution actions", "warning");
 			return;
@@ -692,6 +745,9 @@ export default function (pi: ExtensionAPI) {
 			if (!scope || ui.isDisposed) { ctx.ui.notify("Comment check cancelled", "info"); return; }
 			justMe = scope === JUST_ME;
 		}
+		const resolution = await ui.select(ctx, "Which inline comments should be checked?", [UNRESOLVED_COMMENTS, ALL_INLINE_COMMENTS]);
+		if (!resolution || ui.isDisposed) { ctx.ui.notify("Comment check cancelled", "info"); return; }
+		const includeResolved = resolution === ALL_INLINE_COMMENTS;
 		const remoteUrls = await tryGit(["config", "--get-regexp", "^remote\\..*\\.url$"], cwd);
 		if (ui.isDisposed) return;
 		const pullRequest = await preparePullRequest(pr, cwd, remoteUrls);
@@ -704,15 +760,17 @@ export default function (pi: ExtensionAPI) {
 		}
 		const context = await loadCommentThreads(runCommand, pullRequest);
 		// A thread belongs to its initial author, not every participant replying.
-		const threads = justMe && login ? context.filter((thread) => thread.comments[0]!.author.toLowerCase() === login.toLowerCase()) : context;
+		const byAuthor = justMe && login ? context.filter((thread) => thread.comments[0]!.author.toLowerCase() === login.toLowerCase()) : context;
+		const threads = includeResolved ? byAuthor : byAuthor.filter((thread) => !thread.resolved);
 		if (ui.isDisposed) return;
 		const gitEmail = await tryGit(["config", "user.email"], cwd);
 		const gitName = await tryGit(["config", "user.name"], cwd);
 		if (ui.isDisposed) return;
-		const identity = `Current Git user: ${gitName ?? "unknown"} <${gitEmail ?? "unknown"}>${login ? `; GitHub @${login}` : "; GitHub identity unknown: do not assume any comment author is the current user"}. Checking ${threads.length} comments (including resolved threads).`;
-		state = { mode: "awaiting-check", pullRequest, threads, context, assessments: [], index: 0, identity };
+		const resolutionScope = includeResolved ? "including resolved threads" : "unresolved threads only";
+		const identity = `Current Git user: ${gitName ?? "unknown"} <${gitEmail ?? "unknown"}>${login ? `; GitHub @${login}` : "; GitHub identity unknown: do not assume any comment author is the current user"}. Checking ${threads.length} inline comment(s) (${resolutionScope}).`;
+		state = { mode: "awaiting-check", pullRequest, threads, context, assessments: [], index: 0, identity, autoRetry };
 		ctx.ui.notify(threads.length
-			? `Checking ${threads.length} PR comment(s)${justMe ? ` opened by @${login}` : " from all authors"}…`
+			? `Checking ${threads.length} ${includeResolved ? "" : "unresolved "}inline PR comment(s)${justMe ? ` opened by @${login}` : " from all authors"}…`
 			: "No matching PR comments to check; generating PR summary…", "info");
 		pi.sendUserMessage(`${identity}\n${checkPrompt(pullRequest, threads[0], context, 0, threads.length)}`);
 	}
@@ -725,24 +783,79 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("Comment check cancelled; no GitHub actions sent", "info");
 			return;
 		}
+		if (!selected.length) {
+			state = { mode: "idle" };
+			ctx.ui.notify("Comment check completed: 0 action(s) confirmed", "info");
+			return;
+		}
+		let activePr = check.pullRequest;
 		let completed = 0;
+		const progress: CommentActionProgress[] = selected.map(() => ({ replySent: false, stateUpdated: false }));
+		let refreshing = false;
+		let retried = false;
+		let autoRetried = false;
 		try {
-			if (selected.length) {
-				// Reject stale assessments rather than resolving a thread that gained
-				// replies or changed state while the user was choosing actions.
-				const latest = JSON.parse(await runCommand("gh", ["api", "--hostname", "github.com", `repos/${check.pullRequest.owner}/${check.pullRequest.repo}/pulls/${check.pullRequest.number}`], check.pullRequest.cwd));
-				if (latest.head?.sha !== check.pullRequest.head) throw new Error("PR head changed; run /review check again");
-				const refreshed = await loadCommentThreads(runCommand, check.pullRequest);
-				if (JSON.stringify(refreshed) !== JSON.stringify(check.context)) throw new Error("PR comments or resolution state changed; run /review check again");
-				for (const action of selected) {
+			while (completed < selected.length) {
+				try {
+					const retryOpts = refreshing
+						? { maxAttempts: DEFAULT_GH_RETRY_ATTEMPTS, shouldAbort: () => ui.isDisposed }
+						: { maxAttempts: 1 };
+					let refreshed: CommentThread[];
+					if (!refreshing) {
+						// Reject stale assessments initially rather than silently acting on a
+						// thread whose PR was rebased or gained replies while deciding.
+						const latestHead = await fetchPullRequestHead(runCommand, activePr);
+						if (latestHead !== activePr.head) throw new Error("PR head changed; run /review check again");
+						refreshed = await loadCommentThreads(runCommand, activePr);
+						if (JSON.stringify(refreshed) !== JSON.stringify(check.context)) throw new Error("PR comments or resolution state changed; run /review check again");
+					} else {
+						const latestHead = await runWithRetry(() => fetchPullRequestHead(runCommand, activePr), retryOpts);
+						activePr = { ...activePr, head: latestHead };
+						refreshed = await runWithRetry(() => loadCommentThreads(runCommand, activePr), retryOpts);
+					}
+					const refreshedById = new Map(refreshed.map((thread) => [thread.id, thread]));
+					while (completed < selected.length) {
+						if (ui.isDisposed) return;
+						const action = selected[completed]!;
+						const actionProgress = progress[completed]!;
+						const currentThread = refreshing ? refreshedById.get(action.thread.id) : action.thread;
+						if (!currentThread) throw new Error(`Review thread ${action.thread.id} was not found on the PR`);
+						if (refreshing && action.body && !actionProgress.replySent && hasMatchingReply(action.thread, currentThread, action.body)) {
+							actionProgress.replySent = true;
+						}
+						await publishCommentAction(runCommand, activePr, { ...action, thread: currentThread }, actionProgress, retryOpts);
+						completed++;
+					}
+				} catch (error) {
 					if (ui.isDisposed) return;
-					await publishCommentAction(runCommand, check.pullRequest, action);
-					completed++;
+					const detail = error instanceof Error ? error.message : String(error);
+					const failureMessage = `Comment actions stopped: ${detail}. ${completed}/${selected.length} action(s) confirmed; an action can partially succeed (reply sent but unresolve failed). Check the PR before retrying.`;
+					const remaining = selected.length - completed;
+					let shouldRetry = false;
+					if (check.autoRetry && !autoRetried) {
+						autoRetried = true;
+						shouldRetry = true;
+						ctx.ui.notify(`GitHub comment action failed (${detail}); retrying remaining ${remaining} action(s) automatically…`, "warning");
+					} else if (ui.available(ctx)) {
+						const retryChoice = await ui.select(
+							ctx,
+							`${failureMessage}\n\nRefresh PR state and retry remaining ${remaining} GitHub action(s) automatically?`,
+							[RETRY_GH_ACTIONS, STOP_GH_ACTIONS],
+						);
+						if (ui.isDisposed) return;
+						shouldRetry = retryChoice === RETRY_GH_ACTIONS;
+					}
+					if (!shouldRetry) {
+						ctx.ui.notify(failureMessage, "error");
+						return;
+					}
+					refreshing = true;
+					retried = true;
 				}
 			}
-			if (!ui.isDisposed) ctx.ui.notify(`Comment check completed: ${completed} action(s) confirmed`, "info");
-		} catch (error) {
-			if (!ui.isDisposed) ctx.ui.notify(`Comment actions stopped: ${error instanceof Error ? error.message : String(error)}. ${completed}/${selected.length} action(s) confirmed; an action can partially succeed (reply sent but unresolve failed). Check the PR before retrying; no automatic retry.`, "error");
+			if (!ui.isDisposed) {
+				ctx.ui.notify(`Comment check completed: ${completed} action(s) confirmed${retried ? " (after retry)" : ""}`, "info");
+			}
 		} finally {
 			if (!ui.isDisposed) state = { mode: "idle" };
 		}
@@ -757,21 +870,33 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const checkCommand = args.trim().match(/^check(?:\s|$)/i);
+		const trimmedArgs = args.trim();
+		const checkCommand = trimmedArgs.match(/^check(?:\s|$)/i);
 		if (checkCommand) {
-			const rest = args.trim().slice(5).trim();
-			const justMe = /(?:^|\s)--just-me$/.test(rest);
-			const value = justMe ? rest.replace(/(?:^|\s)--just-me$/, "").trim() : rest;
-			await generateCommentCheck(ctx, ui, workspaceRoot, value ? parsePullRequest(value) : undefined, justMe);
+			const rest = trimmedArgs.slice(5).trim();
+			const tokens = rest ? rest.split(/\s+/) : [];
+			let justMe = false;
+			let autoRetry = false;
+			const positional: string[] = [];
+			for (const token of tokens) {
+				if (token === "--just-me") justMe = true;
+				else if (token === "--auto-retry") autoRetry = true;
+				else positional.push(token);
+			}
+			const value = positional.join(" ");
+			await generateCommentCheck(ctx, ui, workspaceRoot, value ? parsePullRequest(value) : undefined, justMe, autoRetry);
 			return;
 		}
+		const argTokens = trimmedArgs ? trimmedArgs.split(/\s+/) : [];
+		const autoRetry = argTokens.includes("--auto-retry");
+		const cleanedArgs = argTokens.filter((token) => token !== "--auto-retry").join(" ");
 		let pr: PullRequest | undefined;
-		const baseOption = args.trim().match(/^--base\s+([^\s-]\S*)$/);
-		if (args.trim() && !baseOption) pr = parsePullRequest(args);
+		const baseOption = cleanedArgs.match(/^--base\s+([^\s-]\S*)$/);
+		if (cleanedArgs && !baseOption) pr = parsePullRequest(cleanedArgs);
 		const options = pr ? { testExecution: "skip" as const, action: "comment" as const } : await chooseReviewOptions(ctx, ui);
 		if (!options) return;
 		if (options.action === "check") {
-			await generateCommentCheck(ctx, ui, workspaceRoot);
+			await generateCommentCheck(ctx, ui, workspaceRoot, undefined, false, autoRetry);
 			return;
 		}
 		// PR publication mode remains inspection-only even if tests were selected before the mode.
@@ -839,7 +964,10 @@ export default function (pi: ExtensionAPI) {
 			'- Put findings under "## Findings" and any overall coverage notes, test results, residual risks, or final patch-correctness verdict under a separate "## Review assessment" section AFTER all findings. Never append review-wide analysis to an individual finding. Keep finding-specific evidence, fixes, and validation inside that finding, using paragraphs, lists, or headings deeper than level three.',
 			"- Sort findings by criticality: Critical, High, Medium, Low, Nit.",
 			"- Use one third-level heading per finding, exactly in this format: ### [Severity] Short title.",
-			"- For each finding, include affected file(s) and line(s) when they can be inferred, concrete evidence, impact, confidence (High/Medium/Low), trigger or preconditions, a recommended fix when possible, and specific validation.",
+			"- Structure every finding consistently:",
+			"  - Start immediately after the heading with a simplified introduction (**Overview:**) in 1-2 plain-language sentences explaining what the issue is and why it matters before going into technical details.",
+			"  - Then include affected file(s) and line(s) when they can be inferred, concrete evidence, impact, confidence (High/Medium/Low), trigger or preconditions, a recommended fix when possible, and specific validation.",
+			"  - Always end every finding with a **Concrete example:** (a short, realistic scenario, input/output trace, or small code/event snippet grounded in the in-scope changes illustrating how the issue manifests or how the fix behaves).",
 			pullRequest ? '- Inside every finding, include exactly one inline location marker: <!-- pi-review-inline {"path":"relative/file.go","line":123,"side":"RIGHT"} -->. Use an exact repository-relative path from the PR diff, one positive line number, and RIGHT for additions/context or LEFT for deleted lines (old-side line number). For renamed files use the destination path on either side. Select the most relevant commentable line in a diff hunk; do not invent a line outside the diff or choose an unrelated line just to allow publication. The marker is removed before posting. Findings without a valid anchor cannot be published; explain any such limitation.' : undefined,
 			"- Label applicable findings with one or more of: false negative, false positive, event loss, privilege/security boundary, performance under load.",
 			"- Do not rate a speculative concern Critical or High without concrete evidence and a plausible execution path.",
@@ -906,7 +1034,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (ui.isDisposed) return;
 		ctx.ui.notify(pullRequest ? "Generating PR review…" : "Generating code review for committed and staged changes…", "info");
-		state = { mode: "awaiting-review", testExecution, pullRequest };
+		state = { mode: "awaiting-review", testExecution, pullRequest, autoRetry };
 		pi.sendUserMessage(prompt);
 	}
 
@@ -932,7 +1060,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 	}
-	pi.registerCommand("review", { description: "Review changes or check existing comments: /review check URL [--just-me]", handler: async (args, ctx) => { await ctx.waitForIdle(); await runReview(ctx, args); } });
+	pi.registerCommand("review", { description: "Review changes or check inline PR comments: /review [URL] [--auto-retry] | /review check [URL] [--just-me] [--auto-retry]", handler: async (args, ctx) => { await ctx.waitForIdle(); await runReview(ctx, args); } });
 	const web = registerWebCommand("review", async (args) => {
 		if (!current) return;
 		if (!current.isIdle()) { current.ui.notify("Wait for the agent to finish before starting a review", "warning"); return; }

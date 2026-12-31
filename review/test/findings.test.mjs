@@ -44,8 +44,8 @@ test("legacy severity bullets support leading summaries and do not absorb the fo
 	assert.deepEqual(parseFindings(`## Summary\nExplain the PR.\n\n## Findings\n${bullets.join("\n\n")}\n\n---\n\n**Coverage:** Reviewed all files.\npatch is incorrect.`), bullets);
 });
 
-test("finding-specific validation, lists, subheadings and internal separators are preserved", () => {
-	const finding = `${first}\n\n**Confidence:** High\n- Trigger: Invalid input.\n\n---\n\n#### Validation\nRun the regression test.\n\n#### Test coverage\nThis finding needs a negative-index test.`;
+test("finding-specific validation, overview, concrete example, lists, subheadings and internal separators are preserved", () => {
+	const finding = `${first}\n\n**Overview:** Calling parse with a negative or out-of-range index crashes the worker.\n\n**Confidence:** High\n- Trigger: Invalid input.\n\n---\n\n#### Validation\nRun the regression test.\n\n**Concrete example:**\n\`\`\`go\nparse([]int{1, 2}, 5) // panics with index out of range [5] with length 2\n\`\`\``;
 	assert.deepEqual(parseFindings(`${finding}\n\n## Review assessment\nTests were not run.`), [finding]);
 });
 

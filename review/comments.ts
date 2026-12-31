@@ -1,15 +1,21 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewUI } from "./web-ui.js";
 import { PR_SUMMARY_REQUIREMENT, renderPullRequestDescription, type PullRequestSummaryContext } from "./summary.js";
+import { assessmentAccentStyle, showScrollableDecisionDialog } from "./finding-dialog.js";
+import { runWithRetry, type RetryOptions } from "./retry.js";
 
 export type CheckPR = PullRequestSummaryContext & { owner: string; repo: string; number: number; url: string; head: string; base: string; cwd: string };
 type Run = (command: string, args: string[], cwd: string, input?: string) => Promise<string>;
 export type Comment = { id: string; author: string; body: string; url: string; createdAt: string; updatedAt: string; commit?: string; diffHunk?: string };
-export type CommentThread = { id: string; kind: "inline" | "general"; resolved: boolean; outdated?: boolean; path?: string; line?: number; comments: Comment[] };
+export type CommentThread = { id: string; kind: "inline"; resolved: boolean; outdated?: boolean; path?: string; line?: number; comments: Comment[] };
 export type Assessment = { threadId: string; status: "fixed" | "discussion" | "partial" | "pending"; evidence: string; reply: string };
 export const CHECK_COMMENTS = "Check comments";
 export const ALL_COMMENTS = "All authors";
 export const JUST_ME = "Just me";
+export const UNRESOLVED_COMMENTS = "Unresolved only";
+export const ALL_INLINE_COMMENTS = "All comments (including resolved)";
+export const RETRY_GH_ACTIONS = "Retry remaining GitHub actions automatically";
+export const STOP_GH_ACTIONS = "Stop without retrying";
 export const RESOLVE = "1 / Fixed — resolve if still open";
 export const REPLY = "2 / Discussion — edit and send a reply";
 export const REOPEN_REPLY = "3 / Not fully fixed — edit reply and unresolve if resolved";
@@ -31,7 +37,7 @@ function inlineComment(value: any): Comment {
 		createdAt: value.createdAt, updatedAt: value.updatedAt, commit: value.originalCommit?.oid ?? value.commit?.oid, diffHunk: value.diffHunk };
 }
 
-/** Fetch every page, including replies and resolved threads (which may need reopening). */
+/** Fetch every page of inline review threads and their replies (excluding pending comments). */
 export async function loadCommentThreads(run: Run, pr: CheckPR): Promise<CommentThread[]> {
 	const threads: CommentThread[] = [];
 	let cursor: string | null = null;
@@ -62,23 +68,6 @@ export async function loadCommentThreads(run: Run, pr: CheckPR): Promise<Comment
 		}
 		cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
 	} while (cursor);
-	// General review bodies include comments posted by /review itself. GitHub
-	// offers no resolve flag or reply relationship for these or issue comments.
-	for (const endpoint of [`pulls/${pr.number}/reviews`, `issues/${pr.number}/comments`]) {
-		for (let page = 1; ; page++) {
-			const values = await api(run, pr, [`repos/${pr.owner}/${pr.repo}/${endpoint}?per_page=100&page=${page}`]);
-			if (!Array.isArray(values)) throw new Error("Invalid GitHub comment page");
-			for (const value of values) {
-				if (!value.body?.trim() || value.state === "PENDING") continue;
-				threads.push({ id: `${endpoint}:${value.id}`, kind: "general", resolved: false, comments: [{
-					id: String(value.id), author: value.user?.login ?? "[deleted]", body: value.body, url: value.html_url,
-					createdAt: value.created_at ?? value.submitted_at, updatedAt: value.updated_at ?? value.submitted_at,
-					commit: value.commit_id,
-				}] });
-			}
-			if (values.length < 100) break;
-		}
-	}
 	return threads;
 }
 
@@ -131,14 +120,12 @@ export function checkPrompt(pr: CheckPR, thread: CommentThread | undefined, all:
 			"Inspect relevant code with git show, git diff, and git log, using git -C with the supplied workspace root if the current subdirectory no longer exists after checkout. Compare the original comment's commit/diffHunk to the current head; follow renames and inspect callers/tests when necessary.",
 			"Check all replies, resolution status, and code changes. Resolved/outdated does NOT prove fixed. A reply does NOT prove a code change. Distinguish a complete fix, discussion without a relevant fix, an incomplete fix, and an unanswered unchanged concern.",
 			"Explain concrete evidence and whether the current Git user needs to respond (or the conversation is awaiting someone else). Recommend leaving unchanged if uncertain or no useful response is needed. Draft a concise reply in the discussion's language; do not speak as the original author when they are someone else.",
-			"For general comments there is no GitHub reply/resolve relationship; use the PR discussion context below and explicitly acknowledge ambiguity instead of inventing a thread association.",
 			index === 0
 				? "After the PR summary, return only the comment assessment as a JSON object inside a ```json fence with these exact fields. Do not put the PR summary in evidence or reply:"
 				: "Return ONLY a JSON object inside a ```json fence with these exact fields; do not repeat the PR summary:",
 			'{"threadId":"the supplied id","status":"fixed|discussion|partial|pending","evidence":"analysis with code references, reply/change/resolution status and recommended action","reply":"editable proposed response, or empty when no response is needed"}',
 			"Use fixed only if fully addressed; discussion for replies without a relevant fix; partial for code changes that do not fully address the concern; pending for unanswered/no change. No missing inspection may be represented as fixed.",
-			"Comment/thread to assess:", JSON.stringify(thread, null, 2),
-			...(thread.kind === "general" ? ["General PR discussion context (not necessarily replies to this comment):", JSON.stringify(all.filter((item) => item.kind === "general"), null, 2)] : []),
+			"Inline review thread to assess:", JSON.stringify(thread, null, 2),
 		] : ['Return only the "## PR summary" section. There are no matching comment assessments or GitHub actions to generate.']),
 	].join("\n");
 }
@@ -190,27 +177,49 @@ export function parseAssessment(text: string, thread: CommentThread): Assessment
 	return value;
 }
 export function threadDetail(thread: CommentThread, assessment: Assessment): string {
-	return [`${thread.kind === "inline" ? `${thread.path}:${thread.line ?? "outdated"}` : "General PR comment (cannot resolve/unresolve)"}`,
+	return [`${thread.path ?? "unknown"}:${thread.line ?? "outdated"}`,
 		`Resolved: ${thread.resolved}; outdated: ${thread.outdated ?? false}`,
 		...thread.comments.map((comment) => `### @${comment.author} · ${comment.createdAt}\n${comment.url}\n\n${comment.body}`),
 		"### Assessment", assessment.evidence,
 		...(assessment.reply ? ["### Proposed reply", assessment.reply] : [])].join("\n\n");
 }
 export type CommentAction = { thread: CommentThread; action: "resolve" | "reply" | "reopen-reply"; body?: string };
+export type CommentActionProgress = { replySent: boolean; stateUpdated: boolean };
+
+export function hasMatchingReply(originalThread: CommentThread, refreshedThread: CommentThread, body: string): boolean {
+	const originalIds = new Set(originalThread.comments.map((comment) => comment.id));
+	const trimmed = body.trim();
+	return refreshedThread.comments.some((comment) => !originalIds.has(comment.id) && comment.body.trim() === trimmed);
+}
+
 export async function chooseCommentActions(ctx: ExtensionContext, ui: ReviewUI, threads: CommentThread[], assessments: Assessment[]): Promise<CommentAction[] | undefined> {
 	const selected: CommentAction[] = [];
 	for (let index = 0; index < threads.length; index++) {
 		const thread = threads[index]!, assessment = assessments[index]!;
 		const options = [
-			...(thread.kind === "inline" && !thread.resolved ? [RESOLVE] : []), REPLY, REOPEN_REPLY, LEAVE,
+			...(!thread.resolved ? [RESOLVE] : []), REPLY, REOPEN_REPLY, LEAVE,
 		];
-		const preferred = assessment.status === "fixed" ? (thread.kind === "inline" && !thread.resolved ? RESOLVE : LEAVE)
+		const preferred = assessment.status === "fixed" ? (!thread.resolved ? RESOLVE : LEAVE)
 			: assessment.status === "pending" || !assessment.reply.trim() ? LEAVE : assessment.status === "partial" ? REOPEN_REPLY : REPLY;
 		options.splice(options.indexOf(preferred), 1); options.unshift(preferred);
 		const title = `Comment ${index + 1}/${threads.length}`;
 		const detail = threadDetail(thread, assessment);
+		const location = `${thread.path ?? "unknown"}:${thread.line ?? "outdated"}`;
 		const choice = await ui.decide(ctx, { kind: "select", title, detail, options, data: { markdown: true } },
-			(signal) => ctx.ui.select(`${title}\n\n${detail}`, options, { signal }));
+			(signal) => ctx.mode === "tui"
+				? showScrollableDecisionDialog(ctx, {
+					title,
+					subtitle: location,
+					metadata: {
+						text: `Status: ${assessment.status} · Resolved: ${thread.resolved} · Outdated: ${thread.outdated ?? false}`,
+						color: thread.resolved ? "muted" : "mdLink",
+					},
+					body: detail,
+					question: "Choose an action for this inline thread:",
+					options,
+					style: assessmentAccentStyle(assessment.status),
+				}, signal)
+				: ctx.ui.select(`${title}\n\n${detail}`, options, { signal }));
 		if (!choice || ui.isDisposed) return undefined;
 		if (choice === LEAVE) continue;
 		if (choice === RESOLVE) { selected.push({ thread, action: "resolve" }); continue; }
@@ -223,18 +232,33 @@ export async function chooseCommentActions(ctx: ExtensionContext, ui: ReviewUI, 
 	}
 	return selected;
 }
-export async function publishCommentAction(run: Run, pr: CheckPR, action: CommentAction): Promise<void> {
+export async function publishCommentAction(
+	run: Run,
+	pr: CheckPR,
+	action: CommentAction,
+	progress?: CommentActionProgress,
+	retryOptions?: RetryOptions,
+): Promise<void> {
 	const { thread } = action;
-	if (action.body) {
-		if (thread.kind === "inline") {
-			await graphql(run, pr, `mutation($id:ID!,$body:String!) { addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}) { comment { id } } }`, { id: thread.id, body: action.body });
-		} else {
-			await api(run, pr, ["--method", "POST", `repos/${pr.owner}/${pr.repo}/issues/${pr.number}/comments`, "--input", "-"],
-				{ body: `Reply to ${thread.comments[0]!.url}\n\n${action.body}` });
-		}
+	if (action.body && !progress?.replySent) {
+		await runWithRetry(
+			() => graphql(run, pr, `mutation($id:ID!,$body:String!) { addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}) { comment { id } } }`, { id: thread.id, body: action.body }),
+			retryOptions,
+		);
+		if (progress) progress.replySent = true;
 	}
-	if (thread.kind === "inline" && (action.action === "resolve" || action.action === "reopen-reply" && thread.resolved)) {
-		const mutation = action.action === "resolve" ? "resolveReviewThread" : "unresolveReviewThread";
-		await graphql(run, pr, `mutation($id:ID!) { ${mutation}(input:{threadId:$id}) { thread { id isResolved } } }`, { id: thread.id });
+	if (!progress?.stateUpdated) {
+		if (action.action === "resolve" && !thread.resolved) {
+			await runWithRetry(
+				() => graphql(run, pr, `mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id isResolved } } }`, { id: thread.id }),
+				retryOptions,
+			);
+		} else if (action.action === "reopen-reply" && thread.resolved) {
+			await runWithRetry(
+				() => graphql(run, pr, `mutation($id:ID!) { unresolveReviewThread(input:{threadId:$id}) { thread { id isResolved } } }`, { id: thread.id }),
+				retryOptions,
+			);
+		}
+		if (progress) progress.stateUpdated = true;
 	}
 }

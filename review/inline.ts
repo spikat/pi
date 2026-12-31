@@ -2,6 +2,7 @@ import type { CheckPR } from "./comments.js";
 
 type Run = (command: string, args: string[], cwd: string, input?: string) => Promise<string>;
 export type InlineFinding = { body: string; path: string; line: number; side: "LEFT" | "RIGHT" };
+export class InlineAnchorError extends Error {}
 const ANCHOR_PATTERN = /<!--\s*pi-review-inline\s+([\s\S]*?)-->/g;
 
 /** Prefer explicit model metadata; never guess an anchor from arbitrary prose. */
@@ -9,23 +10,23 @@ export function parseInlineFinding(finding: string): InlineFinding {
 	const markers = [...finding.matchAll(ANCHOR_PATTERN)];
 	let location: any;
 	if (markers.length) {
-		if (markers.length !== 1) throw new Error("Each finding must have exactly one pi-review-inline location");
+		if (markers.length !== 1) throw new InlineAnchorError("Each finding must have exactly one pi-review-inline location");
 		try { location = JSON.parse(markers[0]![1]!); }
-		catch { throw new Error("Invalid pi-review-inline JSON location"); }
+		catch { throw new InlineAnchorError("Invalid pi-review-inline JSON location"); }
 	} else {
 		// Compatibility with previous output: only a single explicit File: path:line
 		// is accepted, on the new-code side. Deleted lines require LEFT metadata.
 		const files = [...finding.matchAll(/^File:\s+([^:\n]+):([1-9]\d*)(?=[\s.,;]|$)/gm)];
-		if (files.length !== 1) throw new Error("Missing or ambiguous inline location; include pi-review-inline path, line and side metadata");
+		if (files.length !== 1) throw new InlineAnchorError("Missing or ambiguous inline location; include pi-review-inline path, line and side metadata");
 		location = { path: files[0]![1]!.trim(), line: Number(files[0]![2]), side: "RIGHT" };
 	}
 	if (!location || typeof location.path !== "string" || !location.path.trim()
 		|| location.path.startsWith("/") || /[\n\r\0]/.test(location.path) || location.path.split("/").some((part: string) => part === "..")
 		|| !Number.isSafeInteger(location.line) || location.line < 1 || !["LEFT", "RIGHT"].includes(location.side)) {
-		throw new Error("Invalid inline location: expected a repository-relative path, positive line number and LEFT/RIGHT side");
+		throw new InlineAnchorError("Invalid inline location: expected a repository-relative path, positive line number and LEFT/RIGHT side");
 	}
 	const body = finding.replace(ANCHOR_PATTERN, "").trim();
-	if (!body) throw new Error("Empty inline comment body");
+	if (!body) throw new InlineAnchorError("Empty inline comment body");
 	return { body, path: location.path, line: location.line, side: location.side };
 }
 
@@ -49,6 +50,15 @@ export function commentableLines(patch: string): { LEFT: Set<number>; RIGHT: Set
 	return result;
 }
 
+export async function fetchPullRequestHead(run: Run, pr: CheckPR): Promise<string> {
+	const metadata = JSON.parse(await run("gh", ["api", "--hostname", "github.com", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}`], pr.cwd));
+	const head = metadata.head?.sha;
+	if (typeof head !== "string" || !/^[a-f0-9]{40}$/.test(head)) {
+		throw new Error("GitHub returned invalid PR commit metadata");
+	}
+	return head;
+}
+
 /** Validate the complete selected batch before sending any review comment. */
 export async function validateInlineFindings(run: Run, pr: CheckPR, findings: InlineFinding[]): Promise<void> {
 	const prefix = `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}`;
@@ -70,7 +80,7 @@ export async function validateInlineFindings(run: Run, pr: CheckPR, findings: In
 	for (let index = 0; index < findings.length; index++) {
 		const finding = findings[index]!;
 		if (!patches.get(finding.path)?.[finding.side].has(finding.line)) {
-			throw new Error(`Selected finding ${index + 1}: ${finding.path}:${finding.line} (${finding.side}) is not a commentable line in the GitHub PR diff, or its patch is unavailable. No general-comment fallback.`);
+			throw new InlineAnchorError(`Selected finding ${index + 1}: ${finding.path}:${finding.line} (${finding.side}) is not a commentable line in the GitHub PR diff, or its patch is unavailable. No general-comment fallback.`);
 		}
 	}
 	await checkHead();
